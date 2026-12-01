@@ -8,9 +8,11 @@ package tick_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -637,6 +639,229 @@ func TestRunSidecarFallback_PrepareValidatorRejectionQuarantined(t *testing.T) {
 		qBytes, _ := os.ReadFile(filepath.Join(qDir, entries[0].Name()))
 		if !strings.Contains(string(qBytes), "stubbed") {
 			t.Errorf("expected quarantine reason to mention stubbed step citation, got:\n%s", string(qBytes))
+		}
+	})
+}
+
+type failingDistillHousekeeper struct {
+	calls atomic.Int32
+	err   error
+}
+
+func (f *failingDistillHousekeeper) Run(context.Context, harness.Stage, any) (harness.Result, error) {
+	f.calls.Add(1)
+	return harness.Result{}, f.err
+}
+
+func TestRunSidecarFallback_QuotaCheckedOnceZeroEligibleAndCooldownCircuitBreaker(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("multiple eligible episodes check quota only once per run", func(t *testing.T) {
+		dataDir, repoRoot, jobStore, epStore := setupFallbackTestEnv(t, "repo-fb-quota-once")
+		repoID := "repo-fb-quota-once"
+		parentConv := "parent-conv"
+
+		for i, id := range []string{"ep-q-1", "ep-q-2", "ep-q-3"} {
+			ep := &episode.Episode{
+				Header: episode.Header{
+					EpisodeID:     id,
+					SessionID:     id,
+					ParentEpisode: &parentConv,
+					Ended:         now.Add(-time.Duration(i+1) * time.Minute),
+					Commits:       []string{"abc1234"},
+				},
+				Steps: []harness.Step{
+					{Index: 1, Kind: harness.StepKindCommand, Command: "git commit -m test", Commit: "abc1234"},
+				},
+			}
+			if _, err := epStore.WriteEpisode(ep); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		fakeHK := fake.NewFakeHousekeeper()
+		fakeHK.SetResult(harness.StageDistill, harness.Result{
+			Payload: "NONE\necho_token: {{echo_token}}\n",
+			Usage:   harness.Usage{InputTokens: 50, OutputTokens: 10},
+		})
+
+		var quotaCalls atomic.Int32
+		exec := tick.NewPipelineExecutor(dataDir, repoRoot, repoID, jobStore, epStore)
+		exec.SetHousekeeper(fakeHK)
+		exec.Now = func() time.Time { return now }
+		exec.QuotaChecker = func(context.Context) (*telemetry.QuotaStatus, error) {
+			quotaCalls.Add(1)
+			return &telemetry.QuotaStatus{
+				Buckets: []telemetry.QuotaBucket{{ID: "flash", RemainingFraction: 0.90}},
+			}, nil
+		}
+
+		if _, err := exec.RunSidecarFallback(context.Background()); err != nil {
+			t.Fatalf("RunSidecarFallback failed: %v", err)
+		}
+		if len(fakeHK.RunHistory) != 3 {
+			t.Fatalf("expected 3 distiller runs, got %d", len(fakeHK.RunHistory))
+		}
+		if quotaCalls.Load() != 1 {
+			t.Fatalf("expected QuotaChecker called exactly once across 3 episodes, got %d", quotaCalls.Load())
+		}
+	})
+
+	t.Run("zero eligible episodes never checks quota", func(t *testing.T) {
+		dataDir, repoRoot, jobStore, epStore := setupFallbackTestEnv(t, "repo-fb-zero-eligible")
+		repoID := "repo-fb-zero-eligible"
+
+		ep := &episode.Episode{
+			Header: episode.Header{
+				EpisodeID: "ep-active-only",
+				SessionID: "conv-active-only",
+				RepoID:    repoID,
+				Started:   now.Add(-15 * time.Minute),
+				Ended:     now.Add(-5 * time.Minute), // < 2h idle
+			},
+			Steps: []harness.Step{
+				{Index: 1, Kind: harness.StepKindCommand, Command: "git commit -m wip", Commit: "1234567890abcdef1234567890abcdef12345678"},
+			},
+		}
+		if _, err := epStore.WriteEpisode(ep); err != nil {
+			t.Fatal(err)
+		}
+
+		var quotaCalls atomic.Int32
+		exec := tick.NewPipelineExecutor(dataDir, repoRoot, repoID, jobStore, epStore)
+		exec.SetHousekeeper(fake.NewFakeHousekeeper())
+		exec.Now = func() time.Time { return now }
+		exec.QuotaChecker = func(context.Context) (*telemetry.QuotaStatus, error) {
+			quotaCalls.Add(1)
+			return &telemetry.QuotaStatus{
+				Buckets: []telemetry.QuotaBucket{{ID: "flash", RemainingFraction: 0.90}},
+			}, nil
+		}
+
+		if _, err := exec.RunSidecarFallback(context.Background()); err != nil {
+			t.Fatalf("RunSidecarFallback failed: %v", err)
+		}
+		if quotaCalls.Load() != 0 {
+			t.Fatalf("expected 0 QuotaChecker calls with no eligible episodes, got %d", quotaCalls.Load())
+		}
+	})
+
+	t.Run("quota blocked records cooldown and skips subsequent ticks", func(t *testing.T) {
+		dataDir, repoRoot, jobStore, epStore := setupFallbackTestEnv(t, "repo-fb-quota-cooldown")
+		repoID := "repo-fb-quota-cooldown"
+		parentConv := "parent-conv"
+
+		ep := &episode.Episode{
+			Header: episode.Header{
+				EpisodeID:     "ep-low-1",
+				SessionID:     "ep-low-1",
+				ParentEpisode: &parentConv,
+				Ended:         now.Add(-2 * time.Minute),
+				Commits:       []string{"abc1234"},
+			},
+			Steps: []harness.Step{
+				{Index: 1, Kind: harness.StepKindCommand, Command: "git commit -m test", Commit: "abc1234"},
+			},
+		}
+		if _, err := epStore.WriteEpisode(ep); err != nil {
+			t.Fatal(err)
+		}
+
+		var quotaCalls atomic.Int32
+		curNow := now
+		newExec := func() *tick.PipelineExecutor {
+			e := tick.NewPipelineExecutor(dataDir, repoRoot, repoID, jobStore, epStore)
+			e.SetHousekeeper(fake.NewFakeHousekeeper())
+			e.Now = func() time.Time { return curNow }
+			e.QuotaChecker = func(context.Context) (*telemetry.QuotaStatus, error) {
+				quotaCalls.Add(1)
+				return &telemetry.QuotaStatus{
+					Buckets: []telemetry.QuotaBucket{{ID: "flash", RemainingFraction: 0.10}},
+				}, nil
+			}
+			return e
+		}
+
+		if _, err := newExec().RunSidecarFallback(context.Background()); err != nil {
+			t.Fatalf("RunSidecarFallback 1 failed: %v", err)
+		}
+		if quotaCalls.Load() != 1 {
+			t.Fatalf("expected 1 quota check on first run, got %d", quotaCalls.Load())
+		}
+
+		curNow = curNow.Add(3 * time.Minute)
+		if _, err := newExec().RunSidecarFallback(context.Background()); err != nil {
+			t.Fatalf("RunSidecarFallback 2 failed: %v", err)
+		}
+		if quotaCalls.Load() != 1 {
+			t.Fatalf("expected 0 quota checks while cooldown active, got %d", quotaCalls.Load())
+		}
+
+		curNow = curNow.Add(tick.DefaultQuotaBlockedCooldown)
+		if _, err := newExec().RunSidecarFallback(context.Background()); err != nil {
+			t.Fatalf("RunSidecarFallback 3 failed: %v", err)
+		}
+		if quotaCalls.Load() != 2 {
+			t.Fatalf("expected quota re-check after cooldown expiry, got %d", quotaCalls.Load())
+		}
+	})
+
+	t.Run("repeated distiller errors trip circuit breaker and set cooldown", func(t *testing.T) {
+		dataDir, repoRoot, jobStore, epStore := setupFallbackTestEnv(t, "repo-fb-err-breaker")
+		repoID := "repo-fb-err-breaker"
+		parentConv := "parent-conv"
+
+		for i, id := range []string{"ep-e-1", "ep-e-2", "ep-e-3", "ep-e-4", "ep-e-5"} {
+			ep := &episode.Episode{
+				Header: episode.Header{
+					EpisodeID:     id,
+					SessionID:     id,
+					ParentEpisode: &parentConv,
+					Ended:         now.Add(-time.Duration(i+1) * time.Minute),
+					Commits:       []string{"abc1234"},
+				},
+				Steps: []harness.Step{
+					{Index: 1, Kind: harness.StepKindCommand, Command: "git commit -m test", Commit: "abc1234"},
+				},
+			}
+			if _, err := epStore.WriteEpisode(ep); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		hk := &failingDistillHousekeeper{err: errors.New("invalid model selection")}
+		var quotaCalls atomic.Int32
+		curNow := now
+		newExec := func() *tick.PipelineExecutor {
+			e := tick.NewPipelineExecutor(dataDir, repoRoot, repoID, jobStore, epStore)
+			e.SetHousekeeper(hk)
+			e.Now = func() time.Time { return curNow }
+			e.QuotaChecker = func(context.Context) (*telemetry.QuotaStatus, error) {
+				quotaCalls.Add(1)
+				return &telemetry.QuotaStatus{
+					Buckets: []telemetry.QuotaBucket{{ID: "flash", RemainingFraction: 0.90}},
+				}, nil
+			}
+			return e
+		}
+
+		if _, err := newExec().RunSidecarFallback(context.Background()); err != nil {
+			t.Fatalf("RunSidecarFallback 1 failed: %v", err)
+		}
+		if hk.calls.Load() != 2 {
+			t.Fatalf("expected circuit breaker to stop after 2 consecutive errors, got %d calls", hk.calls.Load())
+		}
+		if quotaCalls.Load() != 1 {
+			t.Fatalf("expected 1 quota check, got %d", quotaCalls.Load())
+		}
+
+		// Immediate second run hits cooldown: 0 housekeeper calls, 0 quota calls.
+		curNow = curNow.Add(2 * time.Minute)
+		if _, err := newExec().RunSidecarFallback(context.Background()); err != nil {
+			t.Fatalf("RunSidecarFallback 2 failed: %v", err)
+		}
+		if hk.calls.Load() != 2 || quotaCalls.Load() != 1 {
+			t.Fatalf("expected cooldown to skip both hk and quota checks, got hk=%d quota=%d", hk.calls.Load(), quotaCalls.Load())
 		}
 	})
 }

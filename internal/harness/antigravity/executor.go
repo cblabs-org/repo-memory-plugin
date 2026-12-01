@@ -34,23 +34,63 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 
+	"github.com/cblabs-org/repo-memory-plugin/internal/core/config"
+	"github.com/cblabs-org/repo-memory-plugin/internal/core/telemetry"
 	"github.com/cblabs-org/repo-memory-plugin/internal/harness"
+	packagingantigravity "github.com/cblabs-org/repo-memory-plugin/packaging/antigravity"
 )
+
+// DefaultHousekeepingEffort is the default model-agnostic reasoning effort passed to agy.
+const DefaultHousekeepingEffort = "low"
 
 // Housekeeper executes single-turn and warm multi-turn LLM pipeline stages via the agy CLI.
 type Housekeeper struct {
-	DataDir string // Root data directory under which isolated runs/<RepoID> directories are created.
-	RepoID  string // Enrolled repository identifier used to scope the agy project and run directory.
-	Model   string // Model identifier passed to agy --model.
-	Timeout string // Print timeout duration string passed to agy --print-timeout.
+	DataDir string     // Root data directory under which isolated runs/<RepoID> directories are created.
+	RepoID  string     // Enrolled repository identifier used to scope the agy project and run directory.
+	Model   string     // Optional model identifier passed to agy --model (empty lets agent/harness decide).
+	Effort  string     // Reasoning effort passed to agy --effort (empty omits --effort).
+	Timeout string     // Print timeout duration string passed to agy --print-timeout.
+	mu      sync.Mutex // Guards Model and Effort if stale-model fallback latches them empty.
 }
 
-// NewHousekeeper constructs a Housekeeper for dataDir and repoID, applying default model and timeout values when empty.
-func NewHousekeeper(dataDir, repoID, model, timeout string) *Housekeeper {
-	if model == "" {
-		model = "Gemini 3.8 Flash (High)"
+func normalizeEffort(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	switch strings.ToLower(trimmed) {
+	case "none", "default", "off":
+		return ""
+	default:
+		return trimmed
 	}
+}
+
+// NewHousekeeper constructs a Housekeeper for dataDir and repoID, resolving model and effort
+// from explicit args, environment variables, and <dataDir>/config.yaml, and leaving Model empty
+// by default so the harness/agent tier controls model selection.
+func NewHousekeeper(dataDir, repoID, model, timeout string) *Housekeeper {
+	var mCfg config.MachineConfig
+	if strings.TrimSpace(dataDir) != "" {
+		if loaded, err := config.LoadMachineConfig(dataDir); err == nil {
+			mCfg = loaded
+		}
+	}
+
+	model = strings.TrimSpace(model)
+	if model == "" {
+		model = strings.TrimSpace(os.Getenv("REPO_MEMORY_HOUSEKEEPING_MODEL"))
+	}
+	if model == "" {
+		model = strings.TrimSpace(mCfg.HousekeepingModel)
+	}
+
+	effort := DefaultHousekeepingEffort
+	if envEffort, ok := os.LookupEnv("REPO_MEMORY_HOUSEKEEPING_EFFORT"); ok && strings.TrimSpace(envEffort) != "" {
+		effort = normalizeEffort(envEffort)
+	} else if strings.TrimSpace(mCfg.HousekeepingEffort) != "" {
+		effort = normalizeEffort(mCfg.HousekeepingEffort)
+	}
+
 	if timeout == "" {
 		timeout = "5m"
 	}
@@ -58,6 +98,7 @@ func NewHousekeeper(dataDir, repoID, model, timeout string) *Housekeeper {
 		DataDir: dataDir,
 		RepoID:  repoID,
 		Model:   model,
+		Effort:  effort,
 		Timeout: timeout,
 	}
 }
@@ -101,8 +142,61 @@ func resolveCLIBin() string {
 	return "agy"
 }
 
+// prepareAgyEnv builds an isolated environment for Housekeeper agy invocations
+// with global MCP servers disabled and the repo-memory-distiller agent staged.
+func (h *Housekeeper) prepareAgyEnv() []string {
+	isolatedHome, err := telemetry.PrepareIsolatedAgyHome(h.DataDir)
+	if err == nil && isolatedHome != "" {
+		agentPath := filepath.Join(isolatedHome, ".gemini", "config", "agents", "repo-memory-distiller", "agent.md")
+		agentContent := []byte(packagingantigravity.GenerateDistillerAgentMD())
+		if cur, readErr := os.ReadFile(agentPath); readErr != nil || !bytes.Equal(cur, agentContent) {
+			if mkErr := os.MkdirAll(filepath.Dir(agentPath), 0o755); mkErr == nil {
+				_ = os.WriteFile(agentPath, agentContent, 0o644)
+			}
+		}
+		return append(telemetry.IsolatedAgyEnv(os.Environ(), isolatedHome), "REPO_MEMORY_HOUSEKEEPING=1")
+	}
+	return append(os.Environ(), "REPO_MEMORY_HOUSEKEEPING=1", "REPO_MEMORY_INTERNAL=1")
+}
+
+// isInvalidModelSelectionErr reports whether err indicates agy rejected a pinned --model or --effort.
+func isInvalidModelSelectionErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "invalid model selection") ||
+		strings.Contains(lower, "is not recognized as a known model")
+}
+
+// buildAgyArgs constructs common headless agy CLI flags for single-turn and multi-turn runs.
+func (h *Housekeeper) buildAgyArgs(stage harness.Stage, prompt, projectArg, model, effort string, multiTurn bool) []string {
+	args := []string{"-p", prompt}
+	if multiTurn {
+		args = append(args, "--input-format", "stream-json")
+	}
+	args = append(args,
+		"--output-format", "stream-json",
+		"--print-timeout", h.Timeout,
+		"--project", projectArg,
+		"--log-file", os.DevNull,
+		"--dangerously-skip-permissions",
+	)
+	if strings.TrimSpace(model) != "" {
+		args = append(args, "--model", strings.TrimSpace(model))
+	}
+	if strings.TrimSpace(effort) != "" {
+		args = append(args, "--effort", strings.TrimSpace(effort))
+	}
+	if stage == harness.StageDistill || stage == harness.StageConsolidate {
+		args = append(args, "--agent", "repo-memory-distiller")
+	}
+	return args
+}
+
 // Run executes a single pipeline stage via the agy CLI and returns its output payload and token usage.
 // It returns harness.ErrQuotaExhausted (discoverable via errors.Is) if agy exits with code 3.
+// If agy rejects an explicitly configured model/effort, Run warns and retries once using the harness default.
 func (h *Housekeeper) Run(ctx context.Context, stage harness.Stage, input any) (harness.Result, error) {
 	// --- Step 1: Prepare isolated working directory and format stage prompt ---
 	workDir := filepath.Join(h.DataDir, "runs", h.RepoID)
@@ -124,7 +218,6 @@ func (h *Housekeeper) Run(ctx context.Context, stage harness.Stage, input any) (
 			prompt = string(inputBytes)
 		}
 	} else {
-		// Prepare input string
 		inputBytes, err := json.Marshal(input)
 		if err != nil {
 			return harness.Result{}, fmt.Errorf("failed to marshal input: %w", err)
@@ -143,23 +236,57 @@ func (h *Housekeeper) Run(ctx context.Context, stage harness.Stage, input any) (
 		prompt = fmt.Sprintf("You are executing the %s pipeline stage. DO NOT call any tools. %s\n\nInput:\n%s", stage, schemaGuide, string(inputBytes))
 	}
 
-	// --- Step 2: Configure and execute the agy subprocess ---
-	args := []string{
-		"-p", prompt,
-		"--model", h.Model,
-		"--output-format", "stream-json",
-		"--print-timeout", h.Timeout,
-		"--project", projectArg,
-		"--dangerously-skip-permissions",
+	// --- Step 2: Execute with configured model/effort and auto-fallback if rejected ---
+	h.mu.Lock()
+	model := strings.TrimSpace(h.Model)
+	effort := strings.TrimSpace(h.Effort)
+	h.mu.Unlock()
+
+	res, err := h.runOnce(ctx, stage, workDir, projectArg, prompt, model, effort)
+	if err != nil && (model != "" || effort != "") && isInvalidModelSelectionErr(err) {
+		fmt.Fprintf(os.Stderr, "warning: agy rejected model/effort (%q/%q); falling back to harness default: %v\n", model, effort, err)
+		fallbackRes, fallbackErr := h.runOnce(ctx, stage, workDir, projectArg, prompt, "", "")
+		if fallbackErr == nil {
+			h.mu.Lock()
+			h.Model = ""
+			h.Effort = ""
+			h.mu.Unlock()
+		}
+		return fallbackRes, fallbackErr
 	}
-	if stage == harness.StageDistill || stage == harness.StageConsolidate {
-		args = append(args, "--agent", "repo-memory-distiller")
+	return res, err
+}
+
+// encodeStreamJSONPrompts encodes one or more prompts as NDJSON stream-json user events
+// so agy receives arbitrarily large prompts via stdin instead of argv (avoiding ARG_MAX/E2BIG).
+func encodeStreamJSONPrompts(prompts []string) ([]byte, error) {
+	var buf bytes.Buffer
+	for _, prompt := range prompts {
+		var evt streamInputUserEvent
+		evt.Event = "user"
+		evt.Message.Content = prompt
+		line, err := json.Marshal(evt)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal stream-json user event: %w", err)
+		}
+		buf.Write(line)
+		buf.WriteByte('\n')
+	}
+	return buf.Bytes(), nil
+}
+
+func (h *Housekeeper) runOnce(ctx context.Context, stage harness.Stage, workDir, projectArg, prompt, model, effort string) (harness.Result, error) {
+	stdinBytes, err := encodeStreamJSONPrompts([]string{prompt})
+	if err != nil {
+		return harness.Result{}, err
 	}
 
+	args := h.buildAgyArgs(stage, "", projectArg, model, effort, true)
 	cmd := exec.CommandContext(ctx, resolveCLIBin(), args...)
 
-	cmd.Env = append(os.Environ(), "REPO_MEMORY_HOUSEKEEPING=1", "REPO_MEMORY_INTERNAL=1")
+	cmd.Env = h.prepareAgyEnv()
 	cmd.Dir = workDir
+	cmd.Stdin = bytes.NewReader(stdinBytes)
 
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
@@ -173,7 +300,6 @@ func (h *Housekeeper) Run(ctx context.Context, stage harness.Stage, input any) (
 		return harness.Result{}, fmt.Errorf("agy execution failed: %v\nStderr: %s", err, stderr.String())
 	}
 
-	// --- Step 3: Decode stream-json output and extract the result payload and usage ---
 	var result harness.Result
 	decoder := json.NewDecoder(&stdout)
 	for decoder.More() {
@@ -188,7 +314,6 @@ func (h *Housekeeper) Run(ctx context.Context, stage harness.Stage, input any) (
 			payload := msg.Result.Response
 
 			if stage != harness.StageDistill && stage != harness.StageConsolidate {
-				// Find the first { and last }
 				first := strings.Index(payload, "{")
 				last := strings.LastIndex(payload, "}")
 				if first != -1 && last != -1 && last >= first {
@@ -215,6 +340,7 @@ func (h *Housekeeper) Run(ctx context.Context, stage harness.Stage, input any) (
 // RunMultiTurn executes prompts sequentially in a single warm stream-json agy session
 // and returns per-turn results with delta token usage.
 // If the multi-turn agy process exits with code 3, RunMultiTurn returns harness.ErrQuotaExhausted.
+// If agy rejects an explicitly configured model/effort, RunMultiTurn warns and retries once using the harness default.
 func (h *Housekeeper) RunMultiTurn(ctx context.Context, stage harness.Stage, prompts []string) ([]harness.Result, error) {
 	// --- Step 1: Validate prompts and encode stream-json user events into stdin buffer ---
 	if len(prompts) == 0 {
@@ -228,37 +354,38 @@ func (h *Housekeeper) RunMultiTurn(ctx context.Context, stage harness.Stage, pro
 
 	projectArg := fmt.Sprintf("repo-memory-%s", h.RepoID)
 
-	var stdinBuf bytes.Buffer
-	for _, prompt := range prompts {
-		var evt streamInputUserEvent
-		evt.Event = "user"
-		evt.Message.Content = prompt
-		line, err := json.Marshal(evt)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal stream-json user event: %w", err)
+	stdinBytes, err := encodeStreamJSONPrompts(prompts)
+	if err != nil {
+		return nil, err
+	}
+
+	// --- Step 2: Execute with configured model/effort and auto-fallback if rejected ---
+	h.mu.Lock()
+	model := strings.TrimSpace(h.Model)
+	effort := strings.TrimSpace(h.Effort)
+	h.mu.Unlock()
+
+	results, err := h.runMultiTurnOnce(ctx, stage, workDir, projectArg, stdinBytes, len(prompts), model, effort)
+	if err != nil && (model != "" || effort != "") && isInvalidModelSelectionErr(err) {
+		fmt.Fprintf(os.Stderr, "warning: agy rejected model/effort (%q/%q); falling back to harness default: %v\n", model, effort, err)
+		fallbackRes, fallbackErr := h.runMultiTurnOnce(ctx, stage, workDir, projectArg, stdinBytes, len(prompts), "", "")
+		if fallbackErr == nil {
+			h.mu.Lock()
+			h.Model = ""
+			h.Effort = ""
+			h.mu.Unlock()
 		}
-		stdinBuf.Write(line)
-		stdinBuf.WriteByte('\n')
+		return fallbackRes, fallbackErr
 	}
+	return results, err
+}
 
-	// --- Step 2: Configure and run the multi-turn agy subprocess ---
-	args := []string{
-		"-p", "",
-		"--input-format", "stream-json",
-		"--output-format", "stream-json",
-		"--model", h.Model,
-		"--print-timeout", h.Timeout,
-		"--project", projectArg,
-		"--dangerously-skip-permissions",
-	}
-	if stage == harness.StageDistill || stage == harness.StageConsolidate {
-		args = append(args, "--agent", "repo-memory-distiller")
-	}
-
+func (h *Housekeeper) runMultiTurnOnce(ctx context.Context, stage harness.Stage, workDir, projectArg string, stdinBytes []byte, promptCount int, model, effort string) ([]harness.Result, error) {
+	args := h.buildAgyArgs(stage, "", projectArg, model, effort, true)
 	cmd := exec.CommandContext(ctx, resolveCLIBin(), args...)
-	cmd.Env = append(os.Environ(), "REPO_MEMORY_HOUSEKEEPING=1", "REPO_MEMORY_INTERNAL=1")
+	cmd.Env = h.prepareAgyEnv()
 	cmd.Dir = workDir
-	cmd.Stdin = &stdinBuf
+	cmd.Stdin = bytes.NewReader(stdinBytes)
 
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
@@ -272,7 +399,6 @@ func (h *Housekeeper) RunMultiTurn(ctx context.Context, stage harness.Stage, pro
 		return nil, fmt.Errorf("agy multi-turn execution failed: %v\nStderr: %s", err, stderr.String())
 	}
 
-	// --- Step 3: Decode per-turn result events and compute incremental token usage ---
 	var results []harness.Result
 	var prevUsage harness.Usage
 
@@ -313,8 +439,8 @@ func (h *Housekeeper) RunMultiTurn(ctx context.Context, stage harness.Stage, pro
 		}
 	}
 
-	if len(results) != len(prompts) {
-		return results, fmt.Errorf("agy multi-turn returned %d results for %d prompts. Stdout: %s\nStderr: %s", len(results), len(prompts), stdout.String(), stderr.String())
+	if len(results) != promptCount {
+		return results, fmt.Errorf("agy multi-turn returned %d results for %d prompts. Stdout: %s\nStderr: %s", len(results), promptCount, stdout.String(), stderr.String())
 	}
 
 	return results, nil

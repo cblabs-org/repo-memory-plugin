@@ -8,8 +8,13 @@ package telemetry_test
 
 import (
 	"context"
+	"fmt"
+	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -164,4 +169,208 @@ func TestCheckQuota_LiveIfAgyPresent(t *testing.T) {
 		t.Errorf("unexpected status: %s", qs.Status)
 	}
 	t.Logf("live CheckQuota found %d buckets in %d groups", len(qs.Buckets), len(qs.Groups))
+}
+
+func TestQuotaHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_QUOTA_HELPER") != "1" {
+		return
+	}
+	if os.Getenv("GO_QUOTA_HELPER_FAIL") == "1" {
+		fmt.Fprintln(os.Stderr, "simulated failure")
+		os.Exit(1)
+	}
+
+	args := os.Args
+	sep := -1
+	for i, a := range args {
+		if a == "--" {
+			sep = i
+			break
+		}
+	}
+	if sep < 0 {
+		os.Exit(2)
+	}
+	passedArgs := args[sep+1:]
+	if outFile := os.Getenv("GO_QUOTA_CAPTURE_FILE"); outFile != "" {
+		wd, _ := os.Getwd()
+		stdinBytes, _ := io.ReadAll(os.Stdin)
+		record := fmt.Sprintf("ARGS=%s\nHOME=%s\nWD=%s\nGEMINI_DIR=%s\nINTERNAL=%s\nSTDIN_LEN=%d\n",
+			strings.Join(passedArgs, "|"),
+			os.Getenv("HOME"),
+			wd,
+			os.Getenv("ANTIGRAVITY_GEMINI_DIR"),
+			os.Getenv("REPO_MEMORY_INTERNAL"),
+			len(stdinBytes),
+		)
+		_ = os.WriteFile(outFile, []byte(record), 0o644)
+	}
+
+	fmt.Print(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","name":"Five Hour Limit Remaining","remaining_fraction":0.88}]}]}}}`)
+	os.Exit(0)
+}
+
+func TestCheckQuota_IsolatedHomeAndLogSuppression(t *testing.T) {
+	dataDir := t.TempDir()
+	captureFile := filepath.Join(t.TempDir(), "capture.txt")
+
+	t.Setenv("REPO_MEMORY_DATA_DIR", dataDir)
+	t.Setenv("ANTIGRAVITY_GEMINI_DIR", "/should/be/stripped")
+	t.Setenv("GO_WANT_QUOTA_HELPER", "1")
+	t.Setenv("GO_QUOTA_CAPTURE_FILE", captureFile)
+
+	restoreLook := telemetry.SetLookPathForTesting(func(file string) (string, error) {
+		return "/fake/agy", nil
+	})
+	defer restoreLook()
+
+	restoreExec := telemetry.SetExecCommandForTesting(func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		helperArgs := append([]string{"-test.run=TestQuotaHelperProcess", "--", name}, args...)
+		return exec.CommandContext(ctx, os.Args[0], helperArgs...)
+	})
+	defer restoreExec()
+
+	qs, err := telemetry.CheckQuota(context.Background())
+	if err != nil {
+		t.Fatalf("CheckQuota failed: %v", err)
+	}
+	if frac, ok := qs.RemainingFraction("gemini-5h"); !ok || frac != 0.88 {
+		t.Fatalf("unexpected quota fraction: %v, ok=%v", frac, ok)
+	}
+
+	captured, err := os.ReadFile(captureFile)
+	if err != nil {
+		t.Fatalf("reading capture file: %v", err)
+	}
+	got := string(captured)
+	expectedHome := filepath.Join(dataDir, "agy-home")
+
+	if !strings.Contains(got, "--log-file|"+os.DevNull) {
+		t.Errorf("expected --log-file %s in args, got:\n%s", os.DevNull, got)
+	}
+	if !strings.Contains(got, "--print-timeout|"+telemetry.DefaultQuotaCommandTimeout.String()) {
+		t.Errorf("expected --print-timeout %s in args, got:\n%s", telemetry.DefaultQuotaCommandTimeout, got)
+	}
+	if !strings.Contains(got, "|-p|/usage|--output-format|json") {
+		t.Errorf("expected -p /usage --output-format json in args, got:\n%s", got)
+	}
+	if !strings.Contains(got, "HOME="+expectedHome+"\n") {
+		t.Errorf("expected isolated HOME=%s, got:\n%s", expectedHome, got)
+	}
+	if !strings.Contains(got, "GEMINI_DIR=\n") {
+		t.Errorf("expected ANTIGRAVITY_GEMINI_DIR stripped, got:\n%s", got)
+	}
+	if !strings.Contains(got, "INTERNAL=1\n") {
+		t.Errorf("expected REPO_MEMORY_INTERNAL=1, got:\n%s", got)
+	}
+	if !strings.Contains(got, "STDIN_LEN=0\n") {
+		t.Errorf("expected non-nil empty stdin, got:\n%s", got)
+	}
+
+	mcpCfg, err := os.ReadFile(filepath.Join(expectedHome, ".gemini", "config", "mcp_config.json"))
+	if err != nil {
+		t.Fatalf("expected isolated mcp_config.json: %v", err)
+	}
+	if strings.TrimSpace(string(mcpCfg)) != `{"mcpServers":{}}` {
+		t.Errorf("expected empty mcpServers config, got: %s", string(mcpCfg))
+	}
+}
+
+func TestCheckQuotaCached_MemoryDiskAndErrorTTL(t *testing.T) {
+	telemetry.ResetQuotaCacheForTesting()
+	defer telemetry.ResetQuotaCacheForTesting()
+
+	dataDir := t.TempDir()
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	restoreNow := telemetry.SetNowForTesting(func() time.Time { return now })
+	defer restoreNow()
+
+	var execCalls atomic.Int32
+	t.Setenv("GO_WANT_QUOTA_HELPER", "1")
+	restoreLook := telemetry.SetLookPathForTesting(func(file string) (string, error) {
+		return "/fake/agy", nil
+	})
+	defer restoreLook()
+
+	restoreExec := telemetry.SetExecCommandForTesting(func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		execCalls.Add(1)
+		helperArgs := append([]string{"-test.run=TestQuotaHelperProcess", "--", name}, args...)
+		return exec.CommandContext(ctx, os.Args[0], helperArgs...)
+	})
+	defer restoreExec()
+
+	// 1. Cold cache triggers live probe.
+	qs1, err := telemetry.CheckQuotaCached(context.Background(), dataDir, 10*time.Minute)
+	if err != nil || qs1 == nil {
+		t.Fatalf("first CheckQuotaCached failed: qs=%+v err=%v", qs1, err)
+	}
+	if execCalls.Load() != 1 {
+		t.Fatalf("expected 1 subprocess call, got %d", execCalls.Load())
+	}
+
+	// 2. Subsequent call within TTL hits in-memory cache.
+	now = now.Add(5 * time.Minute)
+	qs2, err := telemetry.CheckQuotaCached(context.Background(), dataDir, 10*time.Minute)
+	if err != nil || qs2 == nil {
+		t.Fatalf("memory-cached CheckQuotaCached failed: %v", err)
+	}
+	if execCalls.Load() != 1 {
+		t.Fatalf("expected memory cache hit (still 1 call), got %d", execCalls.Load())
+	}
+
+	// 3. After resetting memory cache, disk cache (<dataDir>/quota_cache.json) serves the hit.
+	telemetry.ResetQuotaCacheForTesting()
+	qs3, err := telemetry.CheckQuotaCached(context.Background(), dataDir, 10*time.Minute)
+	if err != nil || qs3 == nil {
+		t.Fatalf("disk-cached CheckQuotaCached failed: %v", err)
+	}
+	if execCalls.Load() != 1 {
+		t.Fatalf("expected disk cache hit (still 1 call), got %d", execCalls.Load())
+	}
+
+	// 4. After TTL expires, refreshes live.
+	now = now.Add(6 * time.Minute) // total 11m
+	if _, err := telemetry.CheckQuotaCached(context.Background(), dataDir, 10*time.Minute); err != nil {
+		t.Fatalf("refreshed CheckQuotaCached failed: %v", err)
+	}
+	if execCalls.Load() != 2 {
+		t.Fatalf("expected refresh after TTL (2 calls), got %d", execCalls.Load())
+	}
+
+	// 5. Context cancellation is NOT cached.
+	telemetry.ResetQuotaCacheForTesting()
+	_ = os.Remove(filepath.Join(dataDir, "quota_cache.json"))
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := telemetry.CheckQuotaCached(canceledCtx, dataDir, 10*time.Minute); err == nil {
+		t.Fatal("expected error on canceled context")
+	}
+	if _, statErr := os.Stat(filepath.Join(dataDir, "quota_cache.json")); statErr == nil {
+		t.Fatal("canceled context error should not be cached to disk")
+	}
+
+	// 6. Non-cancellation failures are cached for DefaultQuotaErrorCacheTTL.
+	t.Setenv("GO_QUOTA_HELPER_FAIL", "1")
+	execCalls.Store(0)
+	if _, err := telemetry.CheckQuotaCached(context.Background(), dataDir, 10*time.Minute); err == nil {
+		t.Fatal("expected simulated failure")
+	}
+	if execCalls.Load() != 1 {
+		t.Fatalf("expected 1 failing probe, got %d", execCalls.Load())
+	}
+	now = now.Add(1 * time.Minute)
+	if _, err := telemetry.CheckQuotaCached(context.Background(), dataDir, 10*time.Minute); err == nil {
+		t.Fatal("expected cached failure within error TTL")
+	}
+	if execCalls.Load() != 1 {
+		t.Fatalf("expected cached error hit (still 1 call), got %d", execCalls.Load())
+	}
+	now = now.Add(2 * time.Minute)
+	t.Setenv("GO_QUOTA_HELPER_FAIL", "0")
+	if _, err := telemetry.CheckQuotaCached(context.Background(), dataDir, 10*time.Minute); err != nil {
+		t.Fatalf("expected recovery after error TTL: %v", err)
+	}
+	if execCalls.Load() != 2 {
+		t.Fatalf("expected re-probe after error TTL (2 calls), got %d", execCalls.Load())
+	}
 }

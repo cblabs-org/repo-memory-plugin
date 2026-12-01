@@ -18,16 +18,19 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/cblabs-org/repo-memory-plugin/internal/core/config"
 	"github.com/cblabs-org/repo-memory-plugin/internal/core/gitops"
 	"github.com/cblabs-org/repo-memory-plugin/internal/core/skills"
+	"github.com/cblabs-org/repo-memory-plugin/internal/core/telemetry"
 	"github.com/cblabs-org/repo-memory-plugin/packaging/antigravity"
 	"github.com/spf13/cobra"
 )
@@ -178,6 +181,26 @@ func RunDoctor(cmd *cobra.Command, targetDir string) error {
 			for _, w := range skillWarnings {
 				fmt.Fprintf(cmd.OutOrStdout(), "⚠ %s\n", w)
 			}
+		}
+	}
+
+	// --- Step 7: Validate explicitly pinned housekeeping_model against live agy models ---
+	pinnedModel := strings.TrimSpace(os.Getenv("REPO_MEMORY_HOUSEKEEPING_MODEL"))
+	if pinnedModel == "" {
+		if mCfg, mErr := config.LoadMachineConfig(dataDir); mErr == nil {
+			pinnedModel = strings.TrimSpace(mCfg.HousekeepingModel)
+		}
+	}
+	if pinnedModel != "" {
+		parentCtx := cmd.Context()
+		if parentCtx == nil {
+			parentCtx = context.Background()
+		}
+		mCtx, cancel := context.WithTimeout(parentCtx, 10*time.Second)
+		models, mErr := telemetry.ListAvailableModels(mCtx, dataDir)
+		cancel()
+		if mErr == nil && len(models) > 0 && !telemetry.ValidateModelName(pinnedModel, models) {
+			fmt.Fprintf(cmd.OutOrStdout(), "⚠ Configured housekeeping_model %q is not in available agy models; unset it to use the harness default or choose a model from 'agy models'.\n", pinnedModel)
 		}
 	}
 

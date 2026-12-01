@@ -34,6 +34,7 @@ package tick
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -253,6 +254,11 @@ func (p *PipelineExecutor) RunConsolidationWithOptions(ctx context.Context, opts
 		}
 	}
 	if !opts.Force && !opts.DryRun {
+		if p.isSpendCooldownActive("consolidation") {
+			res.Skipped = true
+			res.SkipReason = "cooldown_active"
+			return res, nil
+		}
 		due := len(notes) >= DefaultConsolidationMinNotes
 		if !due {
 			if lastStr := strings.TrimSpace(st.LastConsolidationAt); lastStr != "" {
@@ -281,7 +287,10 @@ func (p *PipelineExecutor) RunConsolidationWithOptions(ctx context.Context, opts
 	}
 
 	// Enforce A5 max_items batch cap per consolidation run.
-	_, _, maxItems := p.CheckSpendGuard("consolidation", opts.Force)
+	maxItems := consSpendCfg.MaxItems
+	if maxItems <= 0 {
+		maxItems = config.DefaultSpendConfig().Jobs["consolidation"].MaxItems
+	}
 	if maxItems > 0 && len(notes) > maxItems {
 		notes = notes[:maxItems]
 	}
@@ -289,6 +298,9 @@ func (p *PipelineExecutor) RunConsolidationWithOptions(ctx context.Context, opts
 	// --- Step 4: Verify quota headroom and daily token budget ---
 	if !opts.DryRun && p.hk != nil {
 		if !p.checkQuotaHeadroom(ctx) || p.checkBudget(nil) != nil {
+			if !opts.Force {
+				p.RecordSpendCooldown("consolidation", DefaultQuotaBlockedCooldown)
+			}
 			res.Skipped = true
 			res.SkipReason = "quota_or_budget_exhausted"
 			return res, nil
@@ -481,9 +493,21 @@ func (p *PipelineExecutor) RunConsolidationWithOptions(ctx context.Context, opts
 	}
 
 	// --- Step 9: Run multi-turn stream-json LLM consolidation (or deterministic synthesis when p.hk == nil) ---
+	recordConsolidationErrCooldown := func(consErr error) {
+		if opts.Force || ctx.Err() != nil {
+			return
+		}
+		if errors.Is(consErr, harness.ErrQuotaExhausted) {
+			p.RecordSpendCooldown("consolidation", DefaultQuotaBlockedCooldown)
+		} else {
+			p.RecordSpendCooldown("consolidation", DefaultErrorCooldown)
+		}
+	}
+
 	userLLMOps, uUsage, err := consolidate.ConsolidateDossiers(ctx, p.hk, userInputs, now)
 	p.recordUsage(res, uUsage)
 	if err != nil {
+		recordConsolidationErrCooldown(err)
 		return nil, err
 	}
 
@@ -492,6 +516,7 @@ func (p *PipelineExecutor) RunConsolidationWithOptions(ctx context.Context, opts
 		bOps, bUsage, bErr := consolidate.ConsolidateDossiers(ctx, p.hk, branchInputs[slug], now)
 		p.recordUsage(res, bUsage)
 		if bErr != nil {
+			recordConsolidationErrCooldown(bErr)
 			return nil, bErr
 		}
 		branchLLMOps[slug] = bOps
@@ -500,6 +525,7 @@ func (p *PipelineExecutor) RunConsolidationWithOptions(ctx context.Context, opts
 	repoLLMOps, rUsage, err := consolidate.ConsolidateDossiers(ctx, p.hk, repoInputs, now)
 	p.recordUsage(res, rUsage)
 	if err != nil {
+		recordConsolidationErrCooldown(err)
 		return nil, err
 	}
 

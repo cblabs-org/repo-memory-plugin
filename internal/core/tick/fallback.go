@@ -47,6 +47,9 @@ const (
 	DefaultFallbackIdleThreshold = 2 * time.Hour
 	// MinFallbackQuotaFraction is the minimum quota remaining fraction required to run sidecar fallback.
 	MinFallbackQuotaFraction = 0.25
+	// maxConsecutiveFallbackErrors bounds consecutive distiller failures in one fallback run
+	// so a broken CLI/model config does not spin through every episode until tick timeout.
+	maxConsecutiveFallbackErrors = 2
 )
 
 // now returns the current UTC timestamp using p.Now if configured or time.Now().
@@ -101,6 +104,11 @@ func (p *PipelineExecutor) RunSidecarFallback(ctx context.Context) (int, error) 
 		return 0, nil
 	}
 
+	allowed, _, maxItems := p.CheckSpendInterval("fallback", false)
+	if !allowed {
+		return 0, nil
+	}
+
 	episodes, err := p.epStore.ListEpisodes()
 	if err != nil {
 		return 0, err
@@ -109,7 +117,7 @@ func (p *PipelineExecutor) RunSidecarFallback(ctx context.Context) (int, error) 
 		return 0, nil
 	}
 
-	// --- Step 2: Open optional subagent store and evaluate A5 spend guards ---
+	// --- Step 2: Open optional subagent store and initialize loop counters ---
 	var subStore *state.SubagentStore
 	if p.dataDir != "" && p.repoID != "" {
 		dbPath := state.SubagentDBPath(p.dataDir, p.repoID)
@@ -125,19 +133,21 @@ func (p *PipelineExecutor) RunSidecarFallback(ctx context.Context) (int, error) 
 	distilledCount := 0
 	totalEstimatedTokens := 0
 	totalActualTokens := 0
+	quotaCheckedInLoop := false
+	quotaBlocked := false
+	consecutiveErrors := 0
 	idleThreshold := p.fallbackIdleThreshold()
 	now := p.now()
-
-	allowed, _, maxItems := p.CheckSpendGuard("fallback", false)
-	if !allowed {
-		return 0, nil
-	}
 
 	// --- Step 3: Iterate over episodes and filter by mark, eligibility, and milestone gates ---
 	for _, ep := range episodes {
 		if err := ctx.Err(); err != nil {
 			if distilledCount > 0 {
 				p.RecordSpendRun("fallback", totalEstimatedTokens, totalActualTokens)
+			} else if quotaBlocked {
+				p.RecordSpendCooldown("fallback", DefaultQuotaBlockedCooldown)
+			} else if consecutiveErrors > 0 {
+				p.RecordSpendCooldown("fallback", DefaultErrorCooldown)
 			}
 			return notesWritten, err
 		}
@@ -198,10 +208,15 @@ func (p *PipelineExecutor) RunSidecarFallback(ctx context.Context) (int, error) 
 			continue
 		}
 
-		if !p.checkQuotaHeadroom(ctx) {
-			break
+		if !quotaCheckedInLoop {
+			quotaCheckedInLoop = true
+			if !p.checkQuotaHeadroom(ctx) {
+				quotaBlocked = true
+				break
+			}
 		}
 		if err := p.checkBudget(nil); err != nil {
+			quotaBlocked = true
 			break
 		}
 
@@ -235,10 +250,17 @@ func (p *PipelineExecutor) RunSidecarFallback(ctx context.Context) (int, error) 
 		_ = p.checkBudget(&cost)
 		if err != nil {
 			if errors.Is(err, harness.ErrQuotaExhausted) {
+				quotaBlocked = true
+				break
+			}
+			fmt.Fprintf(os.Stderr, "fallback distill error for repo %s conv %s: %v\n", p.repoID, convID, err)
+			consecutiveErrors++
+			if consecutiveErrors >= maxConsecutiveFallbackErrors {
 				break
 			}
 			continue
 		}
+		consecutiveErrors = 0
 		distilledCount++
 		totalEstimatedTokens += estTokens
 		totalActualTokens += res.Usage.InputTokens + res.Usage.OutputTokens
@@ -355,9 +377,13 @@ func (p *PipelineExecutor) RunSidecarFallback(ctx context.Context) (int, error) 
 		_ = state.SaveMark(p.dataDir, p.repoID, mark)
 	}
 
-	// --- Step 6: Record spend guard telemetry if any episodes were distilled ---
+	// --- Step 6: Record spend guard telemetry or cooldown ---
 	if distilledCount > 0 {
 		p.RecordSpendRun("fallback", totalEstimatedTokens, totalActualTokens)
+	} else if quotaBlocked {
+		p.RecordSpendCooldown("fallback", DefaultQuotaBlockedCooldown)
+	} else if consecutiveErrors > 0 {
+		p.RecordSpendCooldown("fallback", DefaultErrorCooldown)
 	}
 
 	return notesWritten, nil

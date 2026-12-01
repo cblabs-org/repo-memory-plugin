@@ -60,7 +60,11 @@ type PipelineExecutor struct {
 	cfg         config.RepoConfig   // Parsed .memory/config.yaml settings governing budgets, spend guards, and scopes.
 	budgetLimit int                 // Maximum daily token budget allowed for this run.
 	budgetUsed  int                 // Cumulative tokens consumed during this run.
-	mu          sync.Mutex          // Guards budgetUsed and spend guard updates.
+	mu          sync.Mutex          // Guards budgetUsed, memoized quota status, and spend guard updates.
+
+	quotaChecked bool                   // Whether quota has already been probed for this executor instance.
+	quotaStatus  *telemetry.QuotaStatus // Memoized quota status for this executor instance.
+	quotaErr     error                  // Memoized quota probe error for this executor instance.
 
 	FallbackIdleThreshold time.Duration                                         // Idle threshold before sidecar fallback runs (defaults to 2h when <= 0).
 	QuotaChecker          func(context.Context) (*telemetry.QuotaStatus, error) // Optional quota probe override for testing and spend guards.
