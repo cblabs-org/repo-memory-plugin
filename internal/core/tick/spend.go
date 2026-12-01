@@ -10,15 +10,19 @@
  *              token-estimator calibration persistence (Addendum A §6.2–§6.3).
  *
  * Exported Types / Functions:
- * - MaxCalibrationSamples:              Rolling window size for token estimator calibration.
- * - SpendGuardState:                    Persisted per-job timestamps and calibration ratios.
- *   - CalibrationMultiplier():          Returns the rolling median calibration multiplier.
- * - EstimateTokensCalibrated():         Estimates token count using calibrated byte-to-token ratio.
- * - SpendGuardsPath():                  Returns the filesystem path to spend_guards.json.
- * - LoadSpendGuardState():              Reads spend_guards.json from disk.
- * - SaveSpendGuardState():              Atomically writes spend_guards.json to disk.
- * - PipelineExecutor.CheckSpendGuard(): Evaluates whether a background job is allowed under spend guards.
- * - PipelineExecutor.RecordSpendRun():  Records job execution timestamp and token calibration ratio.
+ * - MaxCalibrationSamples:                  Rolling window size for token estimator calibration.
+ * - DefaultQuotaBlockedCooldown:            Cooldown applied after quota/budget exhaustion.
+ * - DefaultErrorCooldown:                   Cooldown applied after repeated LLM execution errors.
+ * - SpendGuardState:                        Persisted per-job timestamps, cooldowns, and calibration ratios.
+ *   - CalibrationMultiplier():              Returns the rolling median calibration multiplier.
+ * - EstimateTokensCalibrated():             Estimates token count using calibrated byte-to-token ratio.
+ * - SpendGuardsPath():                      Returns the filesystem path to spend_guards.json.
+ * - LoadSpendGuardState():                  Reads spend_guards.json from disk.
+ * - SaveSpendGuardState():                  Atomically writes spend_guards.json to disk.
+ * - PipelineExecutor.CheckSpendInterval():  Evaluates cooldown and min_interval without probing quota.
+ * - PipelineExecutor.CheckSpendGuard():     Evaluates whether a background job is allowed under spend guards.
+ * - PipelineExecutor.RecordSpendCooldown(): Persists a per-job cooldown until timestamp.
+ * - PipelineExecutor.RecordSpendRun():      Records job execution timestamp and token calibration ratio.
  */
 
 package tick
@@ -43,10 +47,18 @@ import (
 // MaxCalibrationSamples is the rolling window size for token estimator calibration (Addendum A §6.3).
 const MaxCalibrationSamples = 10
 
-// SpendGuardState persists per-job last-run timestamps and rolling token calibration ratios
+const (
+	// DefaultQuotaBlockedCooldown is the backoff applied when a job is blocked by quota or budget exhaustion.
+	DefaultQuotaBlockedCooldown = 15 * time.Minute
+	// DefaultErrorCooldown is the backoff applied when a job exits due to repeated LLM execution errors.
+	DefaultErrorCooldown = 15 * time.Minute
+)
+
+// SpendGuardState persists per-job last-run timestamps, cooldowns, and rolling token calibration ratios
 // at <dataDir>/<repoID>/state/spend_guards.json (Addendum A §6.2–§6.3).
 type SpendGuardState struct {
 	LastRunAt         map[string]string `json:"last_run_at,omitempty"`        // RFC3339 last-run timestamp keyed by job kind.
+	CooldownUntil     map[string]string `json:"cooldown_until,omitempty"`     // RFC3339 cooldown expiry keyed by job kind.
 	CalibrationRatios []float64         `json:"calibration_ratios,omitempty"` // Rolling actual/estimated token ratios (up to MaxCalibrationSamples).
 }
 
@@ -93,7 +105,8 @@ func SpendGuardsPath(dataDir, repoID string) string {
 func LoadSpendGuardState(dataDir, repoID string) (SpendGuardState, error) {
 	// --- Step 1: Initialize default state and validate paths ---
 	st := SpendGuardState{
-		LastRunAt: make(map[string]string),
+		LastRunAt:     make(map[string]string),
+		CooldownUntil: make(map[string]string),
 	}
 	if dataDir == "" || repoID == "" {
 		return st, nil
@@ -112,12 +125,15 @@ func LoadSpendGuardState(dataDir, repoID string) (SpendGuardState, error) {
 		return st, nil
 	}
 
-	// --- Step 3: Unmarshal JSON and ensure LastRunAt map is non-nil ---
+	// --- Step 3: Unmarshal JSON and ensure state maps are non-nil ---
 	if err := json.Unmarshal(data, &st); err != nil {
 		return st, fmt.Errorf("parsing spend_guards.json: %w", err)
 	}
 	if st.LastRunAt == nil {
 		st.LastRunAt = make(map[string]string)
+	}
+	if st.CooldownUntil == nil {
+		st.CooldownUntil = make(map[string]string)
 	}
 	return st, nil
 }
@@ -172,19 +188,122 @@ func (p *PipelineExecutor) effectiveSpendConfig() config.SpendConfig {
 	return eff
 }
 
-// checkQuotaWithFloor reports whether remaining model quota across flash (or all) buckets meets floor.
+// resolvedQuotaGroup returns the configured SpendConfig.QuotaGroup or infers the
+// provider quota family ("3p" vs "gemini") from the configured housekeeping model.
+func (p *PipelineExecutor) resolvedQuotaGroup(eff config.SpendConfig) string {
+	if grp := strings.ToLower(strings.TrimSpace(eff.QuotaGroup)); grp != "" {
+		return grp
+	}
+	model := strings.TrimSpace(os.Getenv("REPO_MEMORY_HOUSEKEEPING_MODEL"))
+	if model == "" && p.dataDir != "" {
+		if mCfg, err := config.LoadMachineConfig(p.dataDir); err == nil {
+			model = strings.TrimSpace(mCfg.HousekeepingModel)
+		}
+	}
+	lowerModel := strings.ToLower(model)
+	for _, tok := range []string{"claude", "sonnet", "opus", "haiku", "gpt", "o1-", "o3-", "o4-"} {
+		if strings.Contains(lowerModel, tok) {
+			return "3p"
+		}
+	}
+	if lowerModel == "o1" || lowerModel == "o3" || lowerModel == "o4" {
+		return "3p"
+	}
+	return "gemini"
+}
+
+// selectTargetQuotaBuckets selects quota buckets matching quotaGroup (by group name,
+// bucket ID, or bucket name), falling back to all buckets if quotaGroup is "all"/"*"
+// or if no bucket matches quotaGroup.
+func selectTargetQuotaBuckets(qs *telemetry.QuotaStatus, quotaGroup string) []telemetry.QuotaBucket {
+	type scopedBucket struct {
+		groupName string
+		bucket    telemetry.QuotaBucket
+	}
+
+	var all []scopedBucket
+	seenID := make(map[string]bool)
+	for _, g := range qs.Groups {
+		for _, b := range g.Buckets {
+			all = append(all, scopedBucket{groupName: g.Name, bucket: b})
+			if b.ID != "" {
+				seenID[b.ID] = true
+			}
+		}
+	}
+	for _, b := range qs.Buckets {
+		if b.ID != "" && seenID[b.ID] {
+			continue
+		}
+		all = append(all, scopedBucket{bucket: b})
+	}
+	if len(all) == 0 {
+		return nil
+	}
+
+	outAll := make([]telemetry.QuotaBucket, 0, len(all))
+	for _, sb := range all {
+		outAll = append(outAll, sb.bucket)
+	}
+
+	grp := strings.ToLower(strings.TrimSpace(quotaGroup))
+	if grp == "" || grp == "all" || grp == "*" {
+		return outAll
+	}
+
+	matchesGroup := func(sb scopedBucket) bool {
+		haystack := strings.ToLower(sb.groupName + " " + sb.bucket.ID + " " + sb.bucket.Name)
+		if grp == "3p" {
+			return strings.Contains(haystack, "3p") ||
+				strings.Contains(haystack, "claude") ||
+				strings.Contains(haystack, "gpt")
+		}
+		return strings.Contains(haystack, grp)
+	}
+
+	var matched []telemetry.QuotaBucket
+	for _, sb := range all {
+		if matchesGroup(sb) {
+			matched = append(matched, sb.bucket)
+		}
+	}
+	if len(matched) > 0 {
+		return matched
+	}
+	return outAll
+}
+
+// checkQuotaWithFloor reports whether remaining model quota across the target quota group (or all) buckets meets floor.
+// The underlying quota probe is memoized on PipelineExecutor for the current run and uses the
+// shared disk/memory TTL cache when no custom QuotaChecker is installed.
 func (p *PipelineExecutor) checkQuotaWithFloor(ctx context.Context, floor float64) bool {
-	// --- Step 1: Resolve floor threshold and quota checker function ---
+	// --- Step 1: Resolve floor threshold and return memoized quota if available ---
 	if floor <= 0 {
 		floor = MinFallbackQuotaFraction
 	}
-	checker := p.QuotaChecker
-	if checker == nil {
-		checker = telemetry.CheckQuota
+
+	p.mu.Lock()
+	checked := p.quotaChecked
+	qs := p.quotaStatus
+	err := p.quotaErr
+	p.mu.Unlock()
+
+	if !checked {
+		if p.QuotaChecker != nil {
+			qs, err = p.QuotaChecker(ctx)
+		} else {
+			qs, err = telemetry.CheckQuotaCached(ctx, p.dataDir, telemetry.DefaultQuotaCacheTTL)
+		}
+		if ctx == nil || ctx.Err() == nil {
+			p.mu.Lock()
+			p.quotaChecked = true
+			p.quotaStatus = qs
+			p.quotaErr = err
+			p.mu.Unlock()
+		}
 	}
 
-	// --- Step 2: Query live quota status ---
-	qs, err := checker(ctx)
+	// --- Step 2: Evaluate quota errors and nil status ---
 	if err != nil {
 		if errors.Is(err, harness.ErrQuotaExhausted) {
 			return false
@@ -195,26 +314,10 @@ func (p *PipelineExecutor) checkQuotaWithFloor(ctx context.Context, floor float6
 		return true
 	}
 
-	// --- Step 3: Collect quota buckets and prioritize flash model buckets ---
-	var allBuckets []telemetry.QuotaBucket
-	allBuckets = append(allBuckets, qs.Buckets...)
-	for _, g := range qs.Groups {
-		allBuckets = append(allBuckets, g.Buckets...)
-	}
-	if len(allBuckets) == 0 {
-		return true
-	}
-
-	var flashBuckets []telemetry.QuotaBucket
-	for _, b := range allBuckets {
-		if strings.Contains(strings.ToLower(b.ID), "flash") || strings.Contains(strings.ToLower(b.Name), "flash") {
-			flashBuckets = append(flashBuckets, b)
-		}
-	}
-
-	targetBuckets := flashBuckets
+	// --- Step 3: Select quota buckets for the configured/inferred model family ---
+	targetBuckets := selectTargetQuotaBuckets(qs, p.resolvedQuotaGroup(p.effectiveSpendConfig()))
 	if len(targetBuckets) == 0 {
-		targetBuckets = allBuckets
+		return true
 	}
 
 	// --- Step 4: Verify all target buckets meet the minimum remaining fraction ---
@@ -226,24 +329,55 @@ func (p *PipelineExecutor) checkQuotaWithFloor(ctx context.Context, floor float6
 	return true
 }
 
-// CheckSpendGuard evaluates whether a background LLM job of jobKind is allowed to run
-// under the configured A5 spend guards (min_interval, quota_floor) and returns the
-// effective maxItems batch cap.
-func (p *PipelineExecutor) CheckSpendGuard(jobKind string, force bool) (allowed bool, reason string, maxItems int) {
-	// --- Step 1: Resolve effective spend configuration for jobKind ---
+// resolveJobSpendConfig returns the effective SpendConfig and JobSpendConfig for jobKind.
+func (p *PipelineExecutor) resolveJobSpendConfig(jobKind string) (config.SpendConfig, config.JobSpendConfig) {
 	eff := p.effectiveSpendConfig()
 	jobCfg, ok := eff.Jobs[jobKind]
 	if !ok {
 		def := config.DefaultSpendConfig()
 		jobCfg = def.Jobs[jobKind]
 	}
+	return eff, jobCfg
+}
+
+// isSpendCooldownActive reports whether jobKind is currently within a persisted cooldown window.
+func (p *PipelineExecutor) isSpendCooldownActive(jobKind string) bool {
+	if p.dataDir == "" || p.repoID == "" || jobKind == "" {
+		return false
+	}
+	st, err := LoadSpendGuardState(p.dataDir, p.repoID)
+	if err != nil {
+		return false
+	}
+	untilStr := strings.TrimSpace(st.CooldownUntil[jobKind])
+	if untilStr == "" {
+		return false
+	}
+	untilTime, err := time.Parse(time.RFC3339, untilStr)
+	if err != nil {
+		return false
+	}
+	return p.now().Before(untilTime)
+}
+
+// CheckSpendInterval evaluates persisted cooldown and min_interval for jobKind without probing quota,
+// and returns the effective maxItems batch cap.
+func (p *PipelineExecutor) CheckSpendInterval(jobKind string, force bool) (allowed bool, reason string, maxItems int) {
+	_, jobCfg := p.resolveJobSpendConfig(jobKind)
 	maxItems = jobCfg.MaxItems
 
-	// --- Step 2: Enforce min_interval and quota_floor when not forced ---
-	if !force {
-		if jobCfg.MinInterval != "" && p.dataDir != "" && p.repoID != "" {
-			if minDur, err := time.ParseDuration(jobCfg.MinInterval); err == nil && minDur > 0 {
-				if st, err := LoadSpendGuardState(p.dataDir, p.repoID); err == nil {
+	if !force && p.dataDir != "" && p.repoID != "" {
+		st, err := LoadSpendGuardState(p.dataDir, p.repoID)
+		if err == nil {
+			if untilStr := strings.TrimSpace(st.CooldownUntil[jobKind]); untilStr != "" {
+				if untilTime, err := time.Parse(time.RFC3339, untilStr); err == nil {
+					if p.now().Before(untilTime) {
+						return false, "cooldown active", maxItems
+					}
+				}
+			}
+			if jobCfg.MinInterval != "" {
+				if minDur, err := time.ParseDuration(jobCfg.MinInterval); err == nil && minDur > 0 {
 					if lastStr := strings.TrimSpace(st.LastRunAt[jobKind]); lastStr != "" {
 						if lastTime, err := time.Parse(time.RFC3339, lastStr); err == nil {
 							if p.now().Sub(lastTime) < minDur {
@@ -254,19 +388,56 @@ func (p *PipelineExecutor) CheckSpendGuard(jobKind string, force bool) (allowed 
 				}
 			}
 		}
+	}
 
-		if p.QuotaChecker != nil {
-			if !p.checkQuotaWithFloor(context.Background(), eff.QuotaFloor) {
-				return false, "below quota_floor", maxItems
-			}
+	return true, "", maxItems
+}
+
+// CheckSpendGuard evaluates whether a background LLM job of jobKind is allowed to run
+// under the configured A5 spend guards (cooldown, min_interval, quota_floor) and returns the
+// effective maxItems batch cap.
+func (p *PipelineExecutor) CheckSpendGuard(jobKind string, force bool) (allowed bool, reason string, maxItems int) {
+	allowed, reason, maxItems = p.CheckSpendInterval(jobKind, force)
+	if !allowed {
+		return false, reason, maxItems
+	}
+
+	if !force && p.QuotaChecker != nil {
+		eff, _ := p.resolveJobSpendConfig(jobKind)
+		if !p.checkQuotaWithFloor(context.Background(), eff.QuotaFloor) {
+			return false, "below quota_floor", maxItems
 		}
 	}
 
 	return true, "", maxItems
 }
 
-// RecordSpendRun updates LastRunAt[jobKind] in spend_guards.json and appends
-// actualTokens/estimatedTokens to the rolling 10-sample calibration window when both > 0.
+// RecordSpendCooldown persists a per-job cooldown expiry in spend_guards.json so blocked or
+// failing runs do not re-trigger on every subsequent tick.
+func (p *PipelineExecutor) RecordSpendCooldown(jobKind string, duration time.Duration) {
+	if p.dataDir == "" || p.repoID == "" || jobKind == "" || duration <= 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	st, err := LoadSpendGuardState(p.dataDir, p.repoID)
+	if err != nil {
+		st = SpendGuardState{
+			LastRunAt:     make(map[string]string),
+			CooldownUntil: make(map[string]string),
+		}
+	}
+	if st.CooldownUntil == nil {
+		st.CooldownUntil = make(map[string]string)
+	}
+	st.CooldownUntil[jobKind] = p.now().Add(duration).UTC().Format(time.RFC3339)
+	_ = SaveSpendGuardState(p.dataDir, p.repoID, st)
+}
+
+// RecordSpendRun updates LastRunAt[jobKind] in spend_guards.json, clears any active cooldown
+// for jobKind, and appends actualTokens/estimatedTokens to the rolling 10-sample calibration window
+// when both > 0.
 func (p *PipelineExecutor) RecordSpendRun(jobKind string, estimatedTokens, actualTokens int) {
 	// --- Step 1: Guard against unconfigured paths and acquire executor lock ---
 	if p.dataDir == "" || p.repoID == "" {
@@ -275,13 +446,19 @@ func (p *PipelineExecutor) RecordSpendRun(jobKind string, estimatedTokens, actua
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	// --- Step 2: Load existing state and record job completion timestamp ---
+	// --- Step 2: Load existing state, record completion timestamp, and clear cooldown ---
 	st, err := LoadSpendGuardState(p.dataDir, p.repoID)
 	if err != nil {
-		st = SpendGuardState{LastRunAt: make(map[string]string)}
+		st = SpendGuardState{
+			LastRunAt:     make(map[string]string),
+			CooldownUntil: make(map[string]string),
+		}
 	}
 	if jobKind != "" {
 		st.LastRunAt[jobKind] = p.now().UTC().Format(time.RFC3339)
+		if st.CooldownUntil != nil {
+			delete(st.CooldownUntil, jobKind)
+		}
 	}
 
 	// --- Step 3: Append calibration sample and persist bounded window ---

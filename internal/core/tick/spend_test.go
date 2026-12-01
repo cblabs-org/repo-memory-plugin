@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/cblabs-org/repo-memory-plugin/internal/core/inbox"
 	"github.com/cblabs-org/repo-memory-plugin/internal/core/index"
 	"github.com/cblabs-org/repo-memory-plugin/internal/core/ops"
+	"github.com/cblabs-org/repo-memory-plugin/internal/core/telemetry"
 	"github.com/cblabs-org/repo-memory-plugin/internal/harness"
 )
 
@@ -323,4 +325,158 @@ func TestFormatFreshnessLine_States(t *testing.T) {
 	if !strings.Contains(line2, "HEAD moved since last build · 2 notes not yet consolidated · 1 entries suspect") {
 		t.Errorf("unexpected freshness line (dirty): %q", line2)
 	}
+}
+
+func TestRunConsolidation_QuotaBlockedCooldown(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	repoRoot := t.TempDir()
+	repoID := "repo-cons-cooldown"
+
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	inboxStore := inbox.NewStore(dataDir, repoID)
+	if _, err := inboxStore.Write(&inbox.Note{
+		ID:        "note-cooldown-1",
+		Source:    inbox.SourceTurnNote,
+		Branch:    "main",
+		CreatedAt: now.Add(-48 * time.Hour),
+		Items: []inbox.NoteItem{
+			{Type: dossiers.EntryTypeGotcha, Title: "Cooldown item", Do: "Wait"},
+		},
+	}); err != nil {
+		t.Fatalf("Write note: %v", err)
+	}
+
+	var quotaCalls atomic.Int32
+	newExec := func() *PipelineExecutor {
+		e := NewPipelineExecutor(dataDir, repoRoot, repoID, nil, episode.NewStore(dataDir, repoID))
+		e.Now = func() time.Time { return now }
+		e.SetHousekeeper(&stubDistillHousekeeper{})
+		e.QuotaChecker = func(context.Context) (*telemetry.QuotaStatus, error) {
+			quotaCalls.Add(1)
+			return &telemetry.QuotaStatus{
+				Buckets: []telemetry.QuotaBucket{{ID: "gemini-5h", Name: "Gemini", RemainingFraction: 0.10}},
+			}, nil
+		}
+		return e
+	}
+
+	// 1. First run probes quota once and skips with quota_or_budget_exhausted, recording cooldown.
+	res1, err := newExec().RunConsolidation(ctx, false)
+	if err != nil {
+		t.Fatalf("RunConsolidation 1 failed: %v", err)
+	}
+	if !res1.Skipped || res1.SkipReason != "quota_or_budget_exhausted" {
+		t.Fatalf("expected quota_or_budget_exhausted, got %+v", res1)
+	}
+	if quotaCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 quota call (not duplicate), got %d", quotaCalls.Load())
+	}
+
+	// 2. Immediate next tick skips on cooldown_active without calling QuotaChecker.
+	now = now.Add(2 * time.Minute)
+	res2, err := newExec().RunConsolidation(ctx, false)
+	if err != nil {
+		t.Fatalf("RunConsolidation 2 failed: %v", err)
+	}
+	if !res2.Skipped || res2.SkipReason != "cooldown_active" {
+		t.Fatalf("expected cooldown_active, got %+v", res2)
+	}
+	if quotaCalls.Load() != 1 {
+		t.Fatalf("expected 0 new quota calls during cooldown, got total %d", quotaCalls.Load())
+	}
+
+	// 3. After cooldown elapses, probes quota again.
+	now = now.Add(DefaultQuotaBlockedCooldown)
+	res3, err := newExec().RunConsolidation(ctx, false)
+	if err != nil {
+		t.Fatalf("RunConsolidation 3 failed: %v", err)
+	}
+	if !res3.Skipped || res3.SkipReason != "quota_or_budget_exhausted" {
+		t.Fatalf("expected quota_or_budget_exhausted after cooldown expiry, got %+v", res3)
+	}
+	if quotaCalls.Load() != 2 {
+		t.Fatalf("expected quota re-check after cooldown expiry (total 2), got %d", quotaCalls.Load())
+	}
+}
+
+func TestSpendGuard_FamilyQuotaMatching(t *testing.T) {
+	multiFamilyStatus := func(geminiFrac, thirdPartyFrac float64) *telemetry.QuotaStatus {
+		return &telemetry.QuotaStatus{
+			Status: "SUCCESS",
+			Groups: []telemetry.QuotaGroup{
+				{
+					Name: "Gemini Models",
+					Buckets: []telemetry.QuotaBucket{
+						{ID: "gemini-weekly", Name: "Weekly Limit Remaining", RemainingFraction: geminiFrac},
+						{ID: "gemini-5h", Name: "Five Hour Limit Remaining", RemainingFraction: geminiFrac},
+					},
+				},
+				{
+					Name: "Claude and GPT models",
+					Buckets: []telemetry.QuotaBucket{
+						{ID: "3p-weekly", Name: "Weekly Limit Remaining", RemainingFraction: thirdPartyFrac},
+						{ID: "3p-5h", Name: "Five Hour Limit Remaining", RemainingFraction: thirdPartyFrac},
+					},
+				},
+			},
+		}
+	}
+
+	t.Run("default gemini family ignores exhausted 3p quota", func(t *testing.T) {
+		t.Setenv("REPO_MEMORY_HOUSEKEEPING_MODEL", "")
+		exec := NewPipelineExecutor(t.TempDir(), t.TempDir(), "repo-fam-1", nil, nil)
+		exec.QuotaChecker = func(context.Context) (*telemetry.QuotaStatus, error) {
+			return multiFamilyStatus(0.95, 0.05), nil
+		}
+
+		allowed, reason, _ := exec.CheckSpendGuard("fallback", false)
+		if !allowed || reason != "" {
+			t.Fatalf("expected allowed=true when gemini quota is healthy and 3p is exhausted, got allowed=%v reason=%q", allowed, reason)
+		}
+	})
+
+	t.Run("pinned Claude model infers 3p family and blocks when 3p is low", func(t *testing.T) {
+		t.Setenv("REPO_MEMORY_HOUSEKEEPING_MODEL", "Claude Sonnet 5.5 (Low)")
+		exec := NewPipelineExecutor(t.TempDir(), t.TempDir(), "repo-fam-2", nil, nil)
+		exec.QuotaChecker = func(context.Context) (*telemetry.QuotaStatus, error) {
+			return multiFamilyStatus(0.95, 0.05), nil
+		}
+
+		allowed, reason, _ := exec.CheckSpendGuard("fallback", false)
+		if allowed || reason != "below quota_floor" {
+			t.Fatalf("expected blocked on 3p quota floor, got allowed=%v reason=%q", allowed, reason)
+		}
+	})
+
+	t.Run("explicit spend.quota_group all checks every bucket", func(t *testing.T) {
+		t.Setenv("REPO_MEMORY_HOUSEKEEPING_MODEL", "")
+		exec := NewPipelineExecutor(t.TempDir(), t.TempDir(), "repo-fam-3", nil, nil)
+		cfg := config.DefaultRepoConfig()
+		cfg.Spend.QuotaGroup = "all"
+		exec.SetConfig(cfg)
+		exec.QuotaChecker = func(context.Context) (*telemetry.QuotaStatus, error) {
+			return multiFamilyStatus(0.95, 0.05), nil
+		}
+
+		allowed, reason, _ := exec.CheckSpendGuard("fallback", false)
+		if allowed || reason != "below quota_floor" {
+			t.Fatalf("expected blocked when quota_group=all and 3p is low, got allowed=%v reason=%q", allowed, reason)
+		}
+	})
+
+	t.Run("legacy or unknown bucket schema falls back to all buckets", func(t *testing.T) {
+		t.Setenv("REPO_MEMORY_HOUSEKEEPING_MODEL", "")
+		exec := NewPipelineExecutor(t.TempDir(), t.TempDir(), "repo-fam-4", nil, nil)
+		exec.QuotaChecker = func(context.Context) (*telemetry.QuotaStatus, error) {
+			return &telemetry.QuotaStatus{
+				Buckets: []telemetry.QuotaBucket{{ID: "flash", RemainingFraction: 0.10}},
+			}, nil
+		}
+
+		allowed, reason, _ := exec.CheckSpendGuard("fallback", false)
+		if allowed || reason != "below quota_floor" {
+			t.Fatalf("expected fallback to all buckets when family missing, got allowed=%v reason=%q", allowed, reason)
+		}
+	})
 }

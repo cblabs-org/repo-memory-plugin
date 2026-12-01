@@ -77,6 +77,7 @@ type JobSpendConfig struct {
 // SpendConfig defines rate-limiting and quota guards for background LLM jobs (Addendum A §6.2).
 type SpendConfig struct {
 	QuotaFloor float64                   `json:"quota_floor,omitempty" yaml:"quota_floor,omitempty"` // Minimum remaining quota fraction in [0.0, 1.0] required to run background jobs.
+	QuotaGroup string                    `json:"quota_group,omitempty" yaml:"quota_group,omitempty"` // Target quota bucket family ("gemini", "3p", or "all").
 	Jobs       map[string]JobSpendConfig `json:"jobs,omitempty" yaml:"jobs,omitempty"`               // Per-job-kind rate limits and item caps keyed by job name.
 }
 
@@ -98,15 +99,19 @@ func MergeSpendConfig(base, override SpendConfig) SpendConfig {
 	// --- Step 1: Clone the base spend configuration ---
 	out := SpendConfig{
 		QuotaFloor: base.QuotaFloor,
+		QuotaGroup: base.QuotaGroup,
 		Jobs:       make(map[string]JobSpendConfig, len(base.Jobs)),
 	}
 	for k, v := range base.Jobs {
 		out.Jobs[k] = v
 	}
 
-	// --- Step 2: Overlay non-zero quota floor and per-job overrides ---
+	// --- Step 2: Overlay non-zero quota floor, group, and per-job overrides ---
 	if override.QuotaFloor > 0 {
 		out.QuotaFloor = override.QuotaFloor
+	}
+	if strings.TrimSpace(override.QuotaGroup) != "" {
+		out.QuotaGroup = strings.TrimSpace(override.QuotaGroup)
 	}
 	for k, ov := range override.Jobs {
 		cur := out.Jobs[k]
@@ -139,6 +144,8 @@ func DefaultGapsConfig() GapsConfig {
 type MachineConfig struct {
 	Enabled              bool          `json:"enabled" yaml:"enabled"`                                             // Global kill-switch controlling whether repo-memory is active on this machine.
 	HousekeepingExecutor string        `json:"housekeeping_executor,omitempty" yaml:"housekeeping_executor,omitempty"` // Executor backend for background LLM jobs (e.g. "agy").
+	HousekeepingModel    string        `json:"housekeeping_model,omitempty" yaml:"housekeeping_model,omitempty"`       // Optional explicit model override for background LLM jobs.
+	HousekeepingEffort   string        `json:"housekeeping_effort,omitempty" yaml:"housekeeping_effort,omitempty"`     // Optional reasoning effort override (defaults to "low"; "none" omits --effort).
 	ReportsSurface       string        `json:"reports_surface,omitempty" yaml:"reports_surface,omitempty"`         // Surface used for operator reports (e.g. "agentapi").
 	TickTrigger          string        `json:"tick_trigger,omitempty" yaml:"tick_trigger,omitempty"`               // Mechanism that triggers background housekeeping ticks (e.g. "sidecar").
 	Budgets              BudgetsConfig `json:"budgets,omitempty" yaml:"budgets,omitempty"`                         // Machine-level operational and token budgets.
@@ -163,17 +170,23 @@ func (c *MachineConfig) UnmarshalYAML(value *yaml.Node) error {
 	type rawMachineConfig struct {
 		Enabled              *bool         `yaml:"enabled"`               // Optional explicit enabled state.
 		HousekeepingExecutor string        `yaml:"housekeeping_executor"` // Flat housekeeping executor key.
+		HousekeepingModel    string        `yaml:"housekeeping_model"`    // Flat housekeeping model override key.
+		HousekeepingEffort   string        `yaml:"housekeeping_effort"`   // Flat housekeeping effort override key.
 		ReportsSurface       string        `yaml:"reports_surface"`       // Flat reports surface key.
 		TickTrigger          string        `yaml:"tick_trigger"`          // Flat tick trigger key.
 		Budgets              BudgetsConfig `yaml:"budgets"`               // Nested budgets section.
 		Spend                SpendConfig   `yaml:"spend"`                 // Nested spend section.
 
 		HousekeepingExecutorDot string `yaml:"housekeeping.executor"` // Dotted housekeeping executor key.
+		HousekeepingModelDot    string `yaml:"housekeeping.model"`    // Dotted housekeeping model key.
+		HousekeepingEffortDot   string `yaml:"housekeeping.effort"`   // Dotted housekeeping effort key.
 		ReportsSurfaceDot       string `yaml:"reports.surface"`       // Dotted reports surface key.
 		TickTriggerDot          string `yaml:"tick.trigger"`          // Dotted tick trigger key.
 
 		Housekeeping struct {
 			Executor string `yaml:"executor"` // Nested housekeeping.executor value.
+			Model    string `yaml:"model"`    // Nested housekeeping.model value.
+			Effort   string `yaml:"effort"`   // Nested housekeeping.effort value.
 		} `yaml:"housekeeping"` // Nested housekeeping block.
 		Reports struct {
 			Surface string `yaml:"surface"` // Nested reports.surface value.
@@ -201,6 +214,22 @@ func (c *MachineConfig) UnmarshalYAML(value *yaml.Node) error {
 		c.HousekeepingExecutor = raw.Housekeeping.Executor
 	}
 
+	if raw.HousekeepingModel != "" {
+		c.HousekeepingModel = raw.HousekeepingModel
+	} else if raw.HousekeepingModelDot != "" {
+		c.HousekeepingModel = raw.HousekeepingModelDot
+	} else if raw.Housekeeping.Model != "" {
+		c.HousekeepingModel = raw.Housekeeping.Model
+	}
+
+	if raw.HousekeepingEffort != "" {
+		c.HousekeepingEffort = raw.HousekeepingEffort
+	} else if raw.HousekeepingEffortDot != "" {
+		c.HousekeepingEffort = raw.HousekeepingEffortDot
+	} else if raw.Housekeeping.Effort != "" {
+		c.HousekeepingEffort = raw.Housekeeping.Effort
+	}
+
 	if raw.ReportsSurface != "" {
 		c.ReportsSurface = raw.ReportsSurface
 	} else if raw.ReportsSurfaceDot != "" {
@@ -219,7 +248,7 @@ func (c *MachineConfig) UnmarshalYAML(value *yaml.Node) error {
 
 	// --- Step 3: Apply budgets and merge spend configuration over defaults ---
 	c.Budgets = raw.Budgets
-	if c.Spend.QuotaFloor == 0 && len(c.Spend.Jobs) == 0 {
+	if c.Spend.QuotaFloor == 0 && c.Spend.QuotaGroup == "" && len(c.Spend.Jobs) == 0 {
 		c.Spend = DefaultSpendConfig()
 	}
 	c.Spend = MergeSpendConfig(c.Spend, raw.Spend)
@@ -233,6 +262,8 @@ func (c *MachineConfig) UnmarshalJSON(b []byte) error {
 	type rawMachineJSON struct {
 		Enabled              *bool         `json:"enabled"`               // Explicit JSON enabled toggle (nil when omitted).
 		HousekeepingExecutor string        `json:"housekeeping_executor"` // Top-level JSON housekeeping_executor override.
+		HousekeepingModel    string        `json:"housekeeping_model"`    // Top-level JSON housekeeping_model override.
+		HousekeepingEffort   string        `json:"housekeeping_effort"`   // Top-level JSON housekeeping_effort override.
 		ReportsSurface       string        `json:"reports_surface"`       // Top-level JSON reports_surface override.
 		TickTrigger          string        `json:"tick_trigger"`          // Top-level JSON tick_trigger override.
 		Budgets              BudgetsConfig `json:"budgets"`               // JSON token and latency budgets object.
@@ -240,6 +271,8 @@ func (c *MachineConfig) UnmarshalJSON(b []byte) error {
 
 		Housekeeping struct {
 			Executor string `json:"executor"` // Nested JSON housekeeping.executor string.
+			Model    string `json:"model"`    // Nested JSON housekeeping.model string.
+			Effort   string `json:"effort"`   // Nested JSON housekeeping.effort string.
 		} `json:"housekeeping"` // Nested JSON housekeeping object.
 		Reports struct {
 			Surface string `json:"surface"` // Nested JSON reports.surface string.
@@ -265,6 +298,18 @@ func (c *MachineConfig) UnmarshalJSON(b []byte) error {
 		c.HousekeepingExecutor = raw.Housekeeping.Executor
 	}
 
+	if raw.HousekeepingModel != "" {
+		c.HousekeepingModel = raw.HousekeepingModel
+	} else if raw.Housekeeping.Model != "" {
+		c.HousekeepingModel = raw.Housekeeping.Model
+	}
+
+	if raw.HousekeepingEffort != "" {
+		c.HousekeepingEffort = raw.HousekeepingEffort
+	} else if raw.Housekeeping.Effort != "" {
+		c.HousekeepingEffort = raw.Housekeeping.Effort
+	}
+
 	if raw.ReportsSurface != "" {
 		c.ReportsSurface = raw.ReportsSurface
 	} else if raw.Reports.Surface != "" {
@@ -279,7 +324,7 @@ func (c *MachineConfig) UnmarshalJSON(b []byte) error {
 
 	// --- Step 3: Apply budgets and merge spend configuration over defaults ---
 	c.Budgets = raw.Budgets
-	if c.Spend.QuotaFloor == 0 && len(c.Spend.Jobs) == 0 {
+	if c.Spend.QuotaFloor == 0 && c.Spend.QuotaGroup == "" && len(c.Spend.Jobs) == 0 {
 		c.Spend = DefaultSpendConfig()
 	}
 	c.Spend = MergeSpendConfig(c.Spend, raw.Spend)

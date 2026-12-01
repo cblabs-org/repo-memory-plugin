@@ -696,5 +696,123 @@ func TestResolveDocSeedGlobs_ExcludesStagedWorkspacePlugins(t *testing.T) {
 	}
 }
 
+func TestMachineConfig_HousekeepingModelEffortAndQuotaGroup(t *testing.T) {
+	yamlCases := []struct {
+		name       string
+		content    string
+		wantModel  string
+		wantEffort string
+		wantGroup  string
+	}{
+		{
+			name: "flat YAML keys",
+			content: `enabled: true
+housekeeping_model: gemini-4-neon-low
+housekeeping_effort: medium
+spend:
+  quota_group: 3p
+`,
+			wantModel:  "gemini-4-neon-low",
+			wantEffort: "medium",
+			wantGroup:  "3p",
+		},
+		{
+			name: "dotted YAML keys",
+			content: `enabled: true
+housekeeping.model: Claude Sonnet 5.5 (Low)
+housekeeping.effort: none
+spend:
+  quota_group: all
+`,
+			wantModel:  "Claude Sonnet 5.5 (Low)",
+			wantEffort: "none",
+			wantGroup:  "all",
+		},
+		{
+			name: "nested YAML keys",
+			content: `enabled: true
+housekeeping:
+  model: gemini-4-hydrogen-low
+  effort: low
+`,
+			wantModel:  "gemini-4-hydrogen-low",
+			wantEffort: "low",
+			wantGroup:  "",
+		},
+	}
+
+	for _, tc := range yamlCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var cfg MachineConfig
+			if err := yaml.Unmarshal([]byte(tc.content), &cfg); err != nil {
+				t.Fatalf("yaml.Unmarshal failed: %v", err)
+			}
+			if cfg.HousekeepingModel != tc.wantModel {
+				t.Errorf("HousekeepingModel = %q, want %q", cfg.HousekeepingModel, tc.wantModel)
+			}
+			if cfg.HousekeepingEffort != tc.wantEffort {
+				t.Errorf("HousekeepingEffort = %q, want %q", cfg.HousekeepingEffort, tc.wantEffort)
+			}
+			if cfg.Spend.QuotaGroup != tc.wantGroup {
+				t.Errorf("Spend.QuotaGroup = %q, want %q", cfg.Spend.QuotaGroup, tc.wantGroup)
+			}
+			if len(cfg.Spend.Jobs) == 0 {
+				t.Errorf("expected default Spend.Jobs preserved, got empty")
+			}
+		})
+	}
+
+	jsonCases := []struct {
+		name       string
+		content    string
+		wantModel  string
+		wantEffort string
+		wantGroup  string
+	}{
+		{
+			name:       "flat JSON keys",
+			content:    `{"enabled":true,"housekeeping_model":"gemini-4-neon-low","housekeeping_effort":"low","spend":{"quota_group":"gemini"}}`,
+			wantModel:  "gemini-4-neon-low",
+			wantEffort: "low",
+			wantGroup:  "gemini",
+		},
+		{
+			name:       "nested JSON keys",
+			content:    `{"enabled":true,"housekeeping":{"model":"Claude Opus 5.5 (Low)","effort":"none"},"spend":{"quota_group":"3p"}}`,
+			wantModel:  "Claude Opus 5.5 (Low)",
+			wantEffort: "none",
+			wantGroup:  "3p",
+		},
+	}
+
+	for _, tc := range jsonCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var cfg MachineConfig
+			if err := json.Unmarshal([]byte(tc.content), &cfg); err != nil {
+				t.Fatalf("json.Unmarshal failed: %v", err)
+			}
+			if cfg.HousekeepingModel != tc.wantModel {
+				t.Errorf("HousekeepingModel = %q, want %q", cfg.HousekeepingModel, tc.wantModel)
+			}
+			if cfg.HousekeepingEffort != tc.wantEffort {
+				t.Errorf("HousekeepingEffort = %q, want %q", cfg.HousekeepingEffort, tc.wantEffort)
+			}
+			if cfg.Spend.QuotaGroup != tc.wantGroup {
+				t.Errorf("Spend.QuotaGroup = %q, want %q", cfg.Spend.QuotaGroup, tc.wantGroup)
+			}
+		})
+	}
+
+	base := SpendConfig{QuotaFloor: 0.25, QuotaGroup: "gemini"}
+	preserved := MergeSpendConfig(base, SpendConfig{QuotaFloor: 0.30})
+	if preserved.QuotaGroup != "gemini" || preserved.QuotaFloor != 0.30 {
+		t.Errorf("expected QuotaGroup preserved on merge, got %+v", preserved)
+	}
+	overridden := MergeSpendConfig(base, SpendConfig{QuotaGroup: "3p"})
+	if overridden.QuotaGroup != "3p" || overridden.QuotaFloor != 0.25 {
+		t.Errorf("expected QuotaGroup overridden on merge, got %+v", overridden)
+	}
+}
+
 
 
