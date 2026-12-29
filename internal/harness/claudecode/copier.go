@@ -22,10 +22,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/cblabs-org/repo-memory-plugin/internal/core/config"
 	"github.com/cblabs-org/repo-memory-plugin/internal/core/tick"
 )
+
+// DefaultRawTranscriptMaxAge skips copying Claude Code transcripts older than this
+// age so periodically pruned raw copies are not immediately re-copied on the next tick.
+const DefaultRawTranscriptMaxAge = 30 * 24 * time.Hour
 
 // init registers CopyTranscripts with the background tick runner.
 func init() {
@@ -86,6 +91,9 @@ func CopyTranscripts(ctx context.Context, memoryDataDir string, enrolledRepos ma
 				return nil
 			}
 			if filepath.Ext(path) != ".jsonl" {
+				return nil
+			}
+			if time.Since(info.ModTime()) >= DefaultRawTranscriptMaxAge {
 				return nil
 			}
 

@@ -300,3 +300,113 @@ func md5Hex(data []byte) string {
 	h := md5.Sum(data)
 	return hex.EncodeToString(h[:])
 }
+
+func TestCopyIncremental_CapturedDestinationDeletedDoesNotRecopy(t *testing.T) {
+	tempDir := t.TempDir()
+	srcPath := filepath.Join(tempDir, "transcript.jsonl")
+	queueDir := filepath.Join(tempDir, "queue")
+	stateDir := filepath.Join(tempDir, "state")
+	dstPath := filepath.Join(queueDir, "c-cap.jsonl")
+	statePath := filepath.Join(stateDir, "cursor_c-cap.json")
+
+	content := "{\"step_index\":0,\"content\":\"already captured\"}\n"
+	if err := os.WriteFile(srcPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res1, err := CopyFileIncremental(srcPath, dstPath, statePath, "c-cap")
+	if err != nil {
+		t.Fatalf("initial copy failed: %v", err)
+	}
+	if err := MarkCaptured(stateDir, "c-cap", res1.TotalBytes, res1.PrefixHash); err != nil {
+		t.Fatalf("MarkCaptured failed: %v", err)
+	}
+	if err := os.Remove(dstPath); err != nil {
+		t.Fatal(err)
+	}
+
+	res2, err := CopyFileIncremental(srcPath, dstPath, statePath, "c-cap")
+	if err != nil {
+		t.Fatalf("second copy failed: %v", err)
+	}
+	if res2.FullCopy || res2.BytesCopied != 0 || !res2.AlreadyCaptured {
+		t.Fatalf("expected AlreadyCaptured skip, got %+v", res2)
+	}
+	if _, err := os.Stat(dstPath); !os.IsNotExist(err) {
+		t.Fatalf("expected queue file not to be re-created, err=%v", err)
+	}
+}
+
+func TestCopyIncremental_CapturedSourceGrowsTriggersRecopy(t *testing.T) {
+	tempDir := t.TempDir()
+	srcPath := filepath.Join(tempDir, "transcript.jsonl")
+	queueDir := filepath.Join(tempDir, "queue")
+	stateDir := filepath.Join(tempDir, "state")
+	dstPath := filepath.Join(queueDir, "c-grow.jsonl")
+	statePath := filepath.Join(stateDir, "cursor_c-grow.json")
+
+	part1 := "{\"step_index\":0,\"content\":\"turn 1\"}\n"
+	part2 := "{\"step_index\":1,\"content\":\"turn 2\"}\n"
+	if err := os.WriteFile(srcPath, []byte(part1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res1, err := CopyFileIncremental(srcPath, dstPath, statePath, "c-grow")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := MarkCaptured(stateDir, "c-grow", res1.TotalBytes, res1.PrefixHash); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(dstPath)
+
+	if err := os.WriteFile(srcPath, []byte(part1+part2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := CopyFileIncremental(srcPath, dstPath, statePath, "c-grow")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res2.FullCopy || res2.AlreadyCaptured {
+		t.Fatalf("expected full re-copy when source grew, got %+v", res2)
+	}
+	got, err := os.ReadFile(dstPath)
+	if err != nil || string(got) != part1+part2 {
+		t.Fatalf("re-copied content mismatch: %q err=%v", string(got), err)
+	}
+}
+
+func TestCopyIncremental_CapturedSourceRewrittenSameSizeTriggersRecopy(t *testing.T) {
+	tempDir := t.TempDir()
+	srcPath := filepath.Join(tempDir, "transcript.jsonl")
+	queueDir := filepath.Join(tempDir, "queue")
+	stateDir := filepath.Join(tempDir, "state")
+	dstPath := filepath.Join(queueDir, "c-same.jsonl")
+	statePath := filepath.Join(stateDir, "cursor_c-same.json")
+
+	orig := "{\"step_index\":0,\"content\":\"aaaa\"}\n"
+	rewr := "{\"step_index\":0,\"content\":\"bbbb\"}\n"
+	if len(orig) != len(rewr) {
+		t.Fatal("test fixture lengths must match")
+	}
+	_ = os.WriteFile(srcPath, []byte(orig), 0o644)
+	res1, err := CopyFileIncremental(srcPath, dstPath, statePath, "c-same")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := MarkCaptured(stateDir, "c-same", res1.TotalBytes, res1.PrefixHash); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(dstPath)
+
+	_ = os.WriteFile(srcPath, []byte(rewr), 0o644)
+	res2, err := CopyFileIncremental(srcPath, dstPath, statePath, "c-same")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res2.FullCopy || res2.AlreadyCaptured {
+		t.Fatalf("expected full re-copy on same-size MD5 mismatch, got %+v", res2)
+	}
+	got, err := os.ReadFile(dstPath)
+	if err != nil || string(got) != rewr {
+		t.Fatalf("content mismatch: %q err=%v", string(got), err)
+	}
+}

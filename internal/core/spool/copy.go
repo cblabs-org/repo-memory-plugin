@@ -38,22 +38,50 @@ import (
 
 // CopyState stores the progress and integrity cursor for a transcript copy in state/.
 type CopyState struct {
-	ConversationID string    `json:"conversation_id"` // Identifier of the conversation being copied.
-	SourcePath     string    `json:"source_path"`     // Comma-joined list of resolved source file paths.
-	ByteOffset     int64     `json:"byte_offset"`     // Number of bytes copied so far.
-	PrefixHash     string    `json:"prefix_hash"`     // MD5 hex digest of bytes [0:ByteOffset].
-	CopiedAt       time.Time `json:"copied_at"`       // UTC timestamp when the cursor was last updated.
+	ConversationID string    `json:"conversation_id"`           // Identifier of the conversation being copied.
+	SourcePath     string    `json:"source_path"`               // Comma-joined list of resolved source file paths.
+	ByteOffset     int64     `json:"byte_offset"`               // Number of bytes copied so far.
+	PrefixHash     string    `json:"prefix_hash"`               // MD5 hex digest of bytes [0:ByteOffset].
+	CapturedOffset int64     `json:"captured_offset,omitempty"` // Byte offset already persisted to episodes/.
+	CapturedHash   string    `json:"captured_hash,omitempty"`   // MD5 hex digest of bytes [0:CapturedOffset] already captured.
+	CopiedAt       time.Time `json:"copied_at"`                 // UTC timestamp when the cursor was last updated.
 }
 
 // CopyResult holds the outcome of an incremental or full transcript copy.
 type CopyResult struct {
-	ConversationID string `json:"conversation_id"` // Identifier of the copied conversation.
-	SourcePath     string `json:"source_path"`     // Comma-joined list of source file paths read.
-	DestPath       string `json:"dest_path"`       // Destination file path in the queue directory.
-	BytesCopied    int64  `json:"bytes_copied"`    // Number of bytes written during this copy pass.
-	TotalBytes     int64  `json:"total_bytes"`     // Total byte size of the destination file after copy.
-	FullCopy       bool   `json:"full_copy"`       // True if a full copy was performed instead of an incremental append.
-	PrefixHash     string `json:"prefix_hash"`     // Updated MD5 hex digest of the full destination file.
+	ConversationID  string `json:"conversation_id"`            // Identifier of the copied conversation.
+	SourcePath      string `json:"source_path"`                // Comma-joined list of source file paths read.
+	DestPath        string `json:"dest_path"`                  // Destination file path in the queue directory.
+	BytesCopied     int64  `json:"bytes_copied"`               // Number of bytes written during this copy pass.
+	TotalBytes      int64  `json:"total_bytes"`                // Total byte size of the destination file after copy.
+	FullCopy        bool   `json:"full_copy"`                  // True if a full copy was performed instead of an incremental append.
+	PrefixHash      string `json:"prefix_hash"`                // Updated MD5 hex digest of the full destination file.
+	AlreadyCaptured bool   `json:"already_captured,omitempty"` // True when source matches CapturedOffset/CapturedHash and needs no re-capture.
+}
+
+// MarkCaptured records that bytes [0:byteOffset] matching prefixHash have been durably
+// captured into episodes/, allowing the staged queue file to be safely removed without
+// triggering an unnecessary re-copy on subsequent sweeps.
+func MarkCaptured(stateDir, conversationID string, byteOffset int64, prefixHash string) error {
+	if stateDir == "" || conversationID == "" || byteOffset < 0 {
+		return errors.New("stateDir, conversationID, and non-negative byteOffset are required")
+	}
+	stateFilePath := filepath.Join(stateDir, fmt.Sprintf("cursor_%s.json", conversationID))
+	existing, err := LoadCopyState(stateFilePath)
+	if err != nil {
+		return err
+	}
+	if existing == nil {
+		existing = &CopyState{
+			ConversationID: conversationID,
+			ByteOffset:     byteOffset,
+			PrefixHash:     prefixHash,
+			CopiedAt:       time.Now().UTC(),
+		}
+	}
+	existing.CapturedOffset = byteOffset
+	existing.CapturedHash = prefixHash
+	return SaveCopyState(stateFilePath, existing)
 }
 
 // LoadCopyState reads the copy state cursor from disk.
@@ -239,6 +267,36 @@ func CopyFilesIncremental(srcFiles []string, dstPath, stateFilePath, conversatio
 
 	sourceIdentifier := strings.Join(srcFiles, ",")
 
+	// If the queue destination was already cleaned up after durable episode capture,
+	// verify the source file matches the captured size & MD5 before skipping re-copy.
+	if existingState != nil && dstErr != nil &&
+		existingState.CapturedOffset > 0 &&
+		existingState.CapturedOffset == totalSize &&
+		existingState.CapturedHash != "" {
+		c, r, openErr := openReaders(srcFiles)
+		if openErr == nil {
+			h := md5.New()
+			n, copyErr := io.CopyN(h, r, totalSize)
+			closeAll(c)
+			if copyErr == nil && n == totalSize {
+				srcMD5 := hex.EncodeToString(h.Sum(nil))
+				if srcMD5 == existingState.CapturedHash {
+					return &CopyResult{
+						ConversationID:  conversationID,
+						SourcePath:      sourceIdentifier,
+						DestPath:        dstPath,
+						BytesCopied:     0,
+						TotalBytes:      totalSize,
+						FullCopy:        false,
+						PrefixHash:      srcMD5,
+						AlreadyCaptured: true,
+					}, nil
+				}
+			}
+		}
+		needsFullCopy = true
+	}
+
 	var closers []io.ReadCloser
 	var reader io.Reader
 	hasher := md5.New()
@@ -305,6 +363,10 @@ func CopyFilesIncremental(srcFiles []string, dstPath, stateFilePath, conversatio
 			PrefixHash:     newHash,
 			CopiedAt:       time.Now().UTC(),
 		}
+		if existingState != nil {
+			newState.CapturedOffset = existingState.CapturedOffset
+			newState.CapturedHash = existingState.CapturedHash
+		}
 
 		if err := SaveCopyState(stateFilePath, newState); err != nil {
 			return nil, err
@@ -326,14 +388,18 @@ func CopyFilesIncremental(srcFiles []string, dstPath, stateFilePath, conversatio
 
 	bytesToCopy := totalSize - existingState.ByteOffset
 	if bytesToCopy == 0 {
+		alreadyCaptured := existingState.CapturedOffset == totalSize &&
+			existingState.CapturedHash != "" &&
+			existingState.CapturedHash == existingState.PrefixHash
 		return &CopyResult{
-			ConversationID: conversationID,
-			SourcePath:     sourceIdentifier,
-			DestPath:       dstPath,
-			BytesCopied:    0,
-			TotalBytes:     totalSize,
-			FullCopy:       false,
-			PrefixHash:     existingState.PrefixHash,
+			ConversationID:  conversationID,
+			SourcePath:      sourceIdentifier,
+			DestPath:        dstPath,
+			BytesCopied:     0,
+			TotalBytes:      totalSize,
+			FullCopy:        false,
+			PrefixHash:      existingState.PrefixHash,
+			AlreadyCaptured: alreadyCaptured,
 		}, nil
 	}
 
@@ -368,6 +434,8 @@ func CopyFilesIncremental(srcFiles []string, dstPath, stateFilePath, conversatio
 		SourcePath:     sourceIdentifier,
 		ByteOffset:     newTotalBytes,
 		PrefixHash:     newHash,
+		CapturedOffset: existingState.CapturedOffset,
+		CapturedHash:   existingState.CapturedHash,
 		CopiedAt:       time.Now().UTC(),
 	}
 

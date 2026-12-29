@@ -119,18 +119,49 @@ type streamInputUserEvent struct {
 
 // streamResult represents a decoded JSON event emitted on stdout by agy in stream-json mode.
 type streamResult struct {
-	Event  string `json:"event"` // Stream event type (e.g., "result").
-	Result struct {
-		Status   string `json:"status"`   // Execution status (e.g., "OK" or "ERROR").
-		Response string `json:"response"` // Model response text for the turn.
-		Error    string `json:"error"`    // Error description when Status is "ERROR".
-		Usage    struct {
+	Event          string `json:"event"`           // Stream event type (e.g., "init", "result").
+	ConversationID string `json:"conversation_id"` // Top-level conversation ID emitted on init/result events.
+	Result         struct {
+		ConversationID string `json:"conversation_id"` // Optional nested conversation ID on result events.
+		Status         string `json:"status"`          // Execution status (e.g., "OK" or "ERROR").
+		Response       string `json:"response"`        // Model response text for the turn.
+		Error          string `json:"error"`           // Error description when Status is "ERROR".
+		Usage          struct {
 			InputTokens     int `json:"input_tokens"`      // Cumulative input tokens consumed.
 			OutputTokens    int `json:"output_tokens"`     // Cumulative output tokens generated.
 			ThinkingTokens  int `json:"thinking_tokens"`   // Cumulative thinking tokens consumed.
 			CacheReadTokens int `json:"cache_read_tokens"` // Cumulative cache-read tokens.
 		} `json:"usage"` // Token usage metrics reported for the turn.
 	} `json:"result"` // Nested result payload when Event is "result".
+}
+
+// extractAgyConversationIDs scans NDJSON stream-json stdout bytes and returns deduplicated
+// conversation_id values emitted by agy (including partial output before timeout/error).
+func extractAgyConversationIDs(raw []byte) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var ids []string
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	for decoder.More() {
+		var msg streamResult
+		if err := decoder.Decode(&msg); err != nil {
+			break
+		}
+		for _, cand := range []string{msg.ConversationID, msg.Result.ConversationID} {
+			cand = strings.TrimSpace(cand)
+			if cand == "" {
+				continue
+			}
+			if _, ok := seen[cand]; ok {
+				continue
+			}
+			seen[cand] = struct{}{}
+			ids = append(ids, cand)
+		}
+	}
+	return ids
 }
 
 // resolveCLIBin returns the configured Antigravity CLI executable name or path.
@@ -142,9 +173,9 @@ func resolveCLIBin() string {
 	return "agy"
 }
 
-// prepareAgyEnv builds an isolated environment for Housekeeper agy invocations
-// with global MCP servers disabled and the repo-memory-distiller agent staged.
-func (h *Housekeeper) prepareAgyEnv() []string {
+// prepareAgyHomeAndEnv prepares the isolated agy HOME directory, stages the distiller agent,
+// and returns (isolatedHome, env). isolatedHome is empty if preparation failed.
+func (h *Housekeeper) prepareAgyHomeAndEnv() (string, []string) {
 	isolatedHome, err := telemetry.PrepareIsolatedAgyHome(h.DataDir)
 	if err == nil && isolatedHome != "" {
 		agentPath := filepath.Join(isolatedHome, ".gemini", "config", "agents", "repo-memory-distiller", "agent.md")
@@ -154,9 +185,16 @@ func (h *Housekeeper) prepareAgyEnv() []string {
 				_ = os.WriteFile(agentPath, agentContent, 0o644)
 			}
 		}
-		return append(telemetry.IsolatedAgyEnv(os.Environ(), isolatedHome), "REPO_MEMORY_HOUSEKEEPING=1")
+		return isolatedHome, append(telemetry.IsolatedAgyEnv(os.Environ(), isolatedHome), "REPO_MEMORY_HOUSEKEEPING=1")
 	}
-	return append(os.Environ(), "REPO_MEMORY_HOUSEKEEPING=1", "REPO_MEMORY_INTERNAL=1")
+	return "", append(os.Environ(), "REPO_MEMORY_HOUSEKEEPING=1", "REPO_MEMORY_INTERNAL=1")
+}
+
+// prepareAgyEnv builds an isolated environment for Housekeeper agy invocations
+// with global MCP servers disabled and the repo-memory-distiller agent staged.
+func (h *Housekeeper) prepareAgyEnv() []string {
+	_, env := h.prepareAgyHomeAndEnv()
+	return env
 }
 
 // isInvalidModelSelectionErr reports whether err indicates agy rejected a pinned --model or --effort.
@@ -284,7 +322,8 @@ func (h *Housekeeper) runOnce(ctx context.Context, stage harness.Stage, workDir,
 	args := h.buildAgyArgs(stage, "", projectArg, model, effort, true)
 	cmd := exec.CommandContext(ctx, resolveCLIBin(), args...)
 
-	cmd.Env = h.prepareAgyEnv()
+	isolatedHome, env := h.prepareAgyHomeAndEnv()
+	cmd.Env = env
 	cmd.Dir = workDir
 	cmd.Stdin = bytes.NewReader(stdinBytes)
 
@@ -292,6 +331,15 @@ func (h *Housekeeper) runOnce(ctx context.Context, stage harness.Stage, workDir,
 	var stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+
+	defer func() {
+		if isolatedHome == "" {
+			return
+		}
+		for _, cid := range extractAgyConversationIDs(stdout.Bytes()) {
+			telemetry.RemoveAgyConversation(isolatedHome, cid)
+		}
+	}()
 
 	if err := cmd.Run(); err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 3 {
@@ -301,7 +349,7 @@ func (h *Housekeeper) runOnce(ctx context.Context, stage harness.Stage, workDir,
 	}
 
 	var result harness.Result
-	decoder := json.NewDecoder(&stdout)
+	decoder := json.NewDecoder(bytes.NewReader(stdout.Bytes()))
 	for decoder.More() {
 		var msg streamResult
 		if err := decoder.Decode(&msg); err != nil {
@@ -383,7 +431,8 @@ func (h *Housekeeper) RunMultiTurn(ctx context.Context, stage harness.Stage, pro
 func (h *Housekeeper) runMultiTurnOnce(ctx context.Context, stage harness.Stage, workDir, projectArg string, stdinBytes []byte, promptCount int, model, effort string) ([]harness.Result, error) {
 	args := h.buildAgyArgs(stage, "", projectArg, model, effort, true)
 	cmd := exec.CommandContext(ctx, resolveCLIBin(), args...)
-	cmd.Env = h.prepareAgyEnv()
+	isolatedHome, env := h.prepareAgyHomeAndEnv()
+	cmd.Env = env
 	cmd.Dir = workDir
 	cmd.Stdin = bytes.NewReader(stdinBytes)
 
@@ -391,6 +440,15 @@ func (h *Housekeeper) runMultiTurnOnce(ctx context.Context, stage harness.Stage,
 	var stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+
+	defer func() {
+		if isolatedHome == "" {
+			return
+		}
+		for _, cid := range extractAgyConversationIDs(stdout.Bytes()) {
+			telemetry.RemoveAgyConversation(isolatedHome, cid)
+		}
+	}()
 
 	if err := cmd.Run(); err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 3 {
@@ -402,7 +460,7 @@ func (h *Housekeeper) runMultiTurnOnce(ctx context.Context, stage harness.Stage,
 	var results []harness.Result
 	var prevUsage harness.Usage
 
-	decoder := json.NewDecoder(&stdout)
+	decoder := json.NewDecoder(bytes.NewReader(stdout.Bytes()))
 	for decoder.More() {
 		var msg streamResult
 		if err := decoder.Decode(&msg); err != nil {

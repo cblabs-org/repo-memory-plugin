@@ -50,6 +50,7 @@ package jobs
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -907,4 +908,59 @@ func (s *Store) RequeueKind(ctx context.Context, kind Kind) (int, error) {
 		return 0, err
 	}
 	return int(affected), nil
+}
+
+// PruneCompleted deletes jobs in terminal states (done, dead) whose updated_at
+// timestamp is older than olderThan. It never deletes queued, running, failed,
+// or submitted jobs. Returns the count of deleted rows.
+func (s *Store) PruneCompleted(ctx context.Context, olderThan time.Duration) (int, error) {
+	if olderThan < 0 {
+		return 0, nil
+	}
+	cutoff := time.Now().UTC().Add(-olderThan)
+	query := "DELETE FROM jobs WHERE state IN (?, ?) AND updated_at < ?;"
+	res, err := s.db.ExecContext(ctx, query, string(StateDone), string(StateDead), cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("pruning completed jobs: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("checking pruned jobs affected: %w", err)
+	}
+	if affected > 0 {
+		_, _ = s.db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE);")
+		if affected >= 50 {
+			_, _ = s.db.ExecContext(ctx, "VACUUM;")
+		}
+	}
+	return int(affected), nil
+}
+
+// ActiveConversationIDs returns conversation IDs referenced by non-terminal
+// (queued, running, failed) jobs of the given kind.
+func (s *Store) ActiveConversationIDs(ctx context.Context, kind Kind) (map[string]bool, error) {
+	query := "SELECT payload FROM jobs WHERE kind = ? AND state IN (?, ?, ?);"
+	rows, err := s.db.QueryContext(ctx, query, string(kind), string(StateQueued), string(StateRunning), string(StateFailed))
+	if err != nil {
+		return nil, fmt.Errorf("querying active conversation IDs: %w", err)
+	}
+	defer rows.Close()
+
+	active := make(map[string]bool)
+	for rows.Next() {
+		var payload sql.NullString
+		if err := rows.Scan(&payload); err != nil {
+			continue
+		}
+		if !payload.Valid || payload.String == "" {
+			continue
+		}
+		var meta struct {
+			ConversationID string `json:"conversation_id"`
+		}
+		if err := json.Unmarshal([]byte(payload.String), &meta); err == nil && meta.ConversationID != "" {
+			active[meta.ConversationID] = true
+		}
+	}
+	return active, rows.Err()
 }

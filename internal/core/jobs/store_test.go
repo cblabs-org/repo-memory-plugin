@@ -772,3 +772,109 @@ func TestRequeueKind(t *testing.T) {
 		t.Errorf("expected triageJob state %s, got %s", jobs.StateQueued, checkTriage.State)
 	}
 }
+
+func TestPruneCompleted_PreservesActiveAndRecent(t *testing.T) {
+	tempDir := t.TempDir()
+	store, err := jobs.Open(filepath.Join(tempDir, "jobs.sqlite"))
+	if err != nil {
+		t.Fatalf("jobs.Open failed: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	oldTime := time.Now().UTC().Add(-10 * 24 * time.Hour)
+	recentTime := time.Now().UTC().Add(-1 * time.Hour)
+
+	mkJob := func(key, state string, updated time.Time) string {
+		j, err := store.Enqueue(ctx, &jobs.Job{
+			Kind:           jobs.KindCapture,
+			IdempotencyKey: key,
+			Payload:        `{"conversation_id":"` + key + `"}`,
+		})
+		if err != nil {
+			t.Fatalf("enqueue %s: %v", key, err)
+		}
+		if _, err := store.DB().ExecContext(ctx,
+			"UPDATE jobs SET state = ?, updated_at = ? WHERE id = ?",
+			state, updated, j.ID,
+		); err != nil {
+			t.Fatalf("update %s: %v", key, err)
+		}
+		return j.ID
+	}
+
+	oldDone := mkJob("old-done", string(jobs.StateDone), oldTime)
+	oldDead := mkJob("old-dead", string(jobs.StateDead), oldTime)
+	recentDone := mkJob("recent-done", string(jobs.StateDone), recentTime)
+	recentDead := mkJob("recent-dead", string(jobs.StateDead), recentTime)
+	oldQueued := mkJob("old-queued", string(jobs.StateQueued), oldTime)
+	oldRunning := mkJob("old-running", string(jobs.StateRunning), oldTime)
+	oldFailed := mkJob("old-failed", string(jobs.StateFailed), oldTime)
+	oldSubmitted := mkJob("old-submitted", string(jobs.StateSubmitted), oldTime)
+
+	pruned, err := store.PruneCompleted(ctx, 7*24*time.Hour)
+	if err != nil {
+		t.Fatalf("PruneCompleted failed: %v", err)
+	}
+	if pruned != 2 {
+		t.Fatalf("expected 2 jobs pruned (old done + old dead), got %d", pruned)
+	}
+
+	for _, id := range []string{oldDone, oldDead} {
+		if _, err := store.Get(ctx, id); err != jobs.ErrJobNotFound {
+			t.Errorf("expected %s to be deleted, err=%v", id, err)
+		}
+	}
+	for _, id := range []string{recentDone, recentDead, oldQueued, oldRunning, oldFailed, oldSubmitted} {
+		if _, err := store.Get(ctx, id); err != nil {
+			t.Errorf("expected %s to be preserved, err=%v", id, err)
+		}
+	}
+}
+
+func TestActiveConversationIDs(t *testing.T) {
+	tempDir := t.TempDir()
+	store, err := jobs.Open(filepath.Join(tempDir, "jobs.sqlite"))
+	if err != nil {
+		t.Fatalf("jobs.Open failed: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	add := func(convID string, kind jobs.Kind, state jobs.State) {
+		j, err := store.Enqueue(ctx, &jobs.Job{
+			Kind:           kind,
+			IdempotencyKey: string(kind) + "-" + convID,
+			Payload:        `{"conversation_id":"` + convID + `"}`,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = store.DB().ExecContext(ctx, "UPDATE jobs SET state = ? WHERE id = ?", string(state), j.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	add("c-queued", jobs.KindCapture, jobs.StateQueued)
+	add("c-running", jobs.KindCapture, jobs.StateRunning)
+	add("c-failed", jobs.KindCapture, jobs.StateFailed)
+	add("c-done", jobs.KindCapture, jobs.StateDone)
+	add("c-dead", jobs.KindCapture, jobs.StateDead)
+	add("c-other-kind", jobs.KindTriage, jobs.StateQueued)
+
+	active, err := store.ActiveConversationIDs(ctx, jobs.KindCapture)
+	if err != nil {
+		t.Fatalf("ActiveConversationIDs failed: %v", err)
+	}
+	for _, want := range []string{"c-queued", "c-running", "c-failed"} {
+		if !active[want] {
+			t.Errorf("expected %s in active set, got %v", want, active)
+		}
+	}
+	for _, unwant := range []string{"c-done", "c-dead", "c-other-kind"} {
+		if active[unwant] {
+			t.Errorf("did not expect %s in active set, got %v", unwant, active)
+		}
+	}
+}

@@ -288,8 +288,10 @@ func (p *PipelineExecutor) convertCapturesToEvidence(ctx context.Context) error 
 		// --- Step 3: Resolve transcript path from queue copy or original path ---
 		transcriptPath := entry.TranscriptPath
 		queueCandidate := filepath.Join(p.dataDir, p.repoID, "queue", entry.ConversationID+".jsonl")
-		if _, err := os.Stat(queueCandidate); err == nil {
+		var queueSizeBefore int64 = -1
+		if fi, err := os.Stat(queueCandidate); err == nil {
 			transcriptPath = queueCandidate
+			queueSizeBefore = fi.Size()
 		} else if transcriptPath != "" {
 			if _, err := os.Stat(transcriptPath); err != nil {
 				transcriptPath = ""
@@ -317,6 +319,43 @@ func (p *PipelineExecutor) convertCapturesToEvidence(ctx context.Context) error 
 		}
 
 		_ = p.store.Complete(ctx, job.ID, nil)
+
+		// --- Step 5: Remove staged queue copy after durable capture if unchanged ---
+		if transcriptPath == queueCandidate && queueSizeBefore >= 0 {
+			p.cleanupCapturedQueueFile(entry.ConversationID, queueCandidate, queueSizeBefore)
+		}
 	}
 	return nil
+}
+
+// cleanupCapturedQueueFile marks the conversation cursor as captured and deletes the staged
+// queue copy, aborting if the file grew or the cursor moved ahead during parsing.
+func (p *PipelineExecutor) cleanupCapturedQueueFile(convID, queuePath string, sizeBefore int64) {
+	if convID == "" || queuePath == "" || sizeBefore < 0 {
+		return
+	}
+	fiAfter, err := os.Stat(queuePath)
+	if err != nil {
+		return
+	}
+	if fiAfter.Size() != sizeBefore {
+		return
+	}
+
+	stateDir := filepath.Join(p.dataDir, p.repoID, "state")
+	cursorPath := filepath.Join(stateDir, fmt.Sprintf("cursor_%s.json", convID))
+	cursor, err := spool.LoadCopyState(cursorPath)
+	if err != nil {
+		return
+	}
+	if cursor != nil {
+		if cursor.ByteOffset != fiAfter.Size() {
+			return
+		}
+		if err := spool.MarkCaptured(stateDir, convID, cursor.ByteOffset, cursor.PrefixHash); err != nil {
+			return
+		}
+	}
+
+	_ = os.Remove(queuePath)
 }

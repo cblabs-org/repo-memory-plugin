@@ -104,6 +104,7 @@ func init() {
 	rootCmd.AddCommand(importPACmd)
 	rootCmd.AddCommand(snapshotCmd)
 	rootCmd.AddCommand(usageCmd)
+	rootCmd.AddCommand(cleanupCmd)
 
 	// --- Step 3: Register seeding, op-log, consolidation, and projection subcommands ---
 	rootCmd.AddCommand(seedCmd)

@@ -287,12 +287,22 @@ func checkQuotaWithBaseDir(ctx context.Context, baseDir string) (*QuotaStatus, e
 		"--output-format", "json",
 	)
 	cmd.Stdin = strings.NewReader("")
-	if isolatedHome, isoErr := PrepareIsolatedAgyHome(baseDir); isoErr == nil && isolatedHome != "" {
+	var isolatedHome string
+	if ih, isoErr := PrepareIsolatedAgyHome(baseDir); isoErr == nil && ih != "" {
+		isolatedHome = ih
 		cmd.Dir = isolatedHome
 		cmd.Env = IsolatedAgyEnv(os.Environ(), isolatedHome)
 	}
 
 	out, err := cmd.Output()
+	if isolatedHome != "" && len(out) > 0 {
+		var meta struct {
+			ConversationID string `json:"conversation_id"`
+		}
+		if json.Unmarshal(out, &meta) == nil && meta.ConversationID != "" {
+			RemoveAgyConversation(isolatedHome, meta.ConversationID)
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("executing agy usage: %w", err)
 	}

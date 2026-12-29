@@ -159,6 +159,9 @@ func Sweep(ctx context.Context, memoryDataDir string, enrolledRepos map[string]c
 				fmt.Fprintf(os.Stderr, "incremental copy err for %s: %v\n", s.ConversationID, err)
 				continue
 			}
+			if res != nil && res.AlreadyCaptured && res.BytesCopied == 0 {
+				continue
+			}
 
 			// Copy artifacts from the brain directory
 			brainDir := deriveBrainDir(s.ConversationID, s.TranscriptPath)
