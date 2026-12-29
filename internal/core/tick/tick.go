@@ -139,6 +139,19 @@ func (t *Ticker) Run(ctx context.Context) error {
 		fmt.Fprintf(os.Stderr, "sweep error: %v\n", err)
 	}
 
+	// --- Step 4: Run periodic cleanup of ephemeral state if interval has elapsed ---
+	if ctx.Err() == nil {
+		hasBudget := true
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) < 5*time.Second {
+			hasBudget = false
+		}
+		if hasBudget {
+			if _, _, err := RunPeriodicCleanupIfDue(ctx, t.dataDir, DefaultCleanupInterval, CleanupOptions{}); err != nil {
+				fmt.Fprintf(os.Stderr, "periodic cleanup error: %v\n", err)
+			}
+		}
+	}
+
 	return nil
 }
 

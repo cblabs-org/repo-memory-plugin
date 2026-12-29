@@ -513,3 +513,141 @@ EOF
 	}
 }
 
+func TestHousekeeperRun_CleansUpAgyConversationOnSuccessAndError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script mock not supported on windows")
+	}
+
+	t.Run("success removes own conv and preserves sibling", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		binDir := filepath.Join(tmpDir, "bin")
+		_ = os.MkdirAll(binDir, 0o755)
+		cliDir := filepath.Join(tmpDir, "agy-home", ".gemini", "antigravity-cli")
+		_ = os.MkdirAll(filepath.Join(cliDir, "conversations"), 0o755)
+		_ = os.MkdirAll(filepath.Join(cliDir, "brain", "conv-sibling"), 0o755)
+		_ = os.MkdirAll(filepath.Join(cliDir, "presence"), 0o755)
+		_ = os.WriteFile(filepath.Join(cliDir, "conversations", "conv-sibling.db"), []byte("keep"), 0o644)
+		_ = os.WriteFile(filepath.Join(cliDir, "presence", "conv-sibling.lock"), nil, 0o644)
+
+		fakeAgy := filepath.Join(binDir, "agy")
+		script := `#!/bin/sh
+cat >/dev/null
+CLI="$HOME/.gemini/antigravity-cli"
+mkdir -p "$CLI/conversations" "$CLI/brain/conv-done" "$CLI/presence"
+echo db > "$CLI/conversations/conv-done.db"
+echo wal > "$CLI/conversations/conv-done.db-wal"
+echo tr > "$CLI/brain/conv-done/transcript.jsonl"
+touch "$CLI/presence/conv-done.lock"
+echo '{"event":"init","conversation_id":"conv-done"}'
+echo '{"event":"result","result":{"status":"SUCCESS","response":"NONE","usage":{"input_tokens":5,"output_tokens":1}}}'
+`
+		if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		hk := antigravity.NewHousekeeper(tmpDir, "repo-1", "", "1m")
+		if _, err := hk.Run(context.Background(), harness.StageDistill, "prompt"); err != nil {
+			t.Fatalf("hk.Run failed: %v", err)
+		}
+
+		for _, gone := range []string{
+			filepath.Join(cliDir, "conversations", "conv-done.db"),
+			filepath.Join(cliDir, "conversations", "conv-done.db-wal"),
+			filepath.Join(cliDir, "brain", "conv-done"),
+			filepath.Join(cliDir, "presence", "conv-done.lock"),
+		} {
+			if _, err := os.Stat(gone); !os.IsNotExist(err) {
+				t.Errorf("expected %s cleaned up, err=%v", gone, err)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(cliDir, "conversations", "conv-sibling.db")); err != nil {
+			t.Errorf("expected sibling db preserved, err=%v", err)
+		}
+		if _, err := os.Stat(filepath.Join(tmpDir, "agy-home", ".gemini", "config", "mcp_config.json")); err != nil {
+			t.Errorf("expected mcp_config.json preserved, err=%v", err)
+		}
+	})
+
+	t.Run("exit code 3 still cleans up conv", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		binDir := filepath.Join(tmpDir, "bin")
+		_ = os.MkdirAll(binDir, 0o755)
+		cliDir := filepath.Join(tmpDir, "agy-home", ".gemini", "antigravity-cli")
+
+		fakeAgy := filepath.Join(binDir, "agy")
+		script := `#!/bin/sh
+cat >/dev/null
+CLI="$HOME/.gemini/antigravity-cli"
+mkdir -p "$CLI/conversations" "$CLI/brain/conv-err" "$CLI/presence"
+echo db > "$CLI/conversations/conv-err.db"
+echo wal > "$CLI/conversations/conv-err.db-wal"
+touch "$CLI/presence/conv-err.lock"
+echo '{"event":"init","conversation_id":"conv-err"}'
+exit 3
+`
+		if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		hk := antigravity.NewHousekeeper(tmpDir, "repo-1", "", "1m")
+		_, err := hk.Run(context.Background(), harness.StageDistill, "prompt")
+		if err == nil {
+			t.Fatalf("expected error on exit 3")
+		}
+		for _, gone := range []string{
+			filepath.Join(cliDir, "conversations", "conv-err.db"),
+			filepath.Join(cliDir, "conversations", "conv-err.db-wal"),
+			filepath.Join(cliDir, "brain", "conv-err"),
+			filepath.Join(cliDir, "presence", "conv-err.lock"),
+		} {
+			if _, err := os.Stat(gone); !os.IsNotExist(err) {
+				t.Errorf("expected %s cleaned up after error, err=%v", gone, err)
+			}
+		}
+	})
+}
+
+func TestHousekeeperRunMultiTurn_CleansUpAgyConversation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script mock not supported on windows")
+	}
+
+	tmpDir := t.TempDir()
+	binDir := filepath.Join(tmpDir, "bin")
+	_ = os.MkdirAll(binDir, 0o755)
+	cliDir := filepath.Join(tmpDir, "agy-home", ".gemini", "antigravity-cli")
+
+	fakeAgy := filepath.Join(binDir, "agy")
+	script := `#!/bin/sh
+cat >/dev/null
+CLI="$HOME/.gemini/antigravity-cli"
+mkdir -p "$CLI/conversations" "$CLI/brain/conv-mt" "$CLI/presence"
+echo db > "$CLI/conversations/conv-mt.db"
+echo wal > "$CLI/conversations/conv-mt.db-wal"
+touch "$CLI/presence/conv-mt.lock"
+echo '{"event":"init","conversation_id":"conv-mt"}'
+echo '{"event":"result","result":{"status":"SUCCESS","response":"{\"ops\":[]}","usage":{"input_tokens":10,"output_tokens":2}}}'
+`
+	if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	hk := antigravity.NewHousekeeper(tmpDir, "repo-1", "", "1m")
+	if _, err := hk.RunMultiTurn(context.Background(), harness.StageConsolidate, []string{"b1"}); err != nil {
+		t.Fatalf("RunMultiTurn failed: %v", err)
+	}
+	for _, gone := range []string{
+		filepath.Join(cliDir, "conversations", "conv-mt.db"),
+		filepath.Join(cliDir, "conversations", "conv-mt.db-wal"),
+		filepath.Join(cliDir, "brain", "conv-mt"),
+		filepath.Join(cliDir, "presence", "conv-mt.lock"),
+	} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Errorf("expected %s cleaned up, err=%v", gone, err)
+		}
+	}
+}
+
